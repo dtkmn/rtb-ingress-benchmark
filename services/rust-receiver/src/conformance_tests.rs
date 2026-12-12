@@ -289,11 +289,18 @@ async fn actual_http_duplicate_headers_precedence_and_chunked_size_limit() {
     .run();
     let handle = server.handle();
     let server_task = actix_web::rt::spawn(server);
+    let observed = pipeline.clone();
     tokio::task::spawn_blocking(move || {
         let body = br#"{"id":"id","site":{},"device":{}}"#;
         let length = format!("Content-Length: {}\r\n", body.len());
         let duplicated_type = format!("Content-Type: application/json\r\nContent-Type: application/json\r\n{length}");
-        assert_eq!(raw_status(address, duplicated_type.as_bytes(), body), 415);
+        // Actix HTTP rejects duplicate Content-Type fields before the middleware
+        // can return its application-level 415 or record a request.
+        assert_eq!(raw_status(address, duplicated_type.as_bytes(), body), 400);
+        let snapshot = observed.snapshot();
+        assert_eq!(snapshot["http_status_counts"], serde_json::json!({}));
+        assert_eq!(snapshot["admission_candidates"], 0);
+        assert_eq!(snapshot["admitted"], 0);
         let duplicated_encoding = format!("Content-Type: application/json\r\nContent-Encoding: identity\r\nContent-Encoding: identity\r\n{length}");
         assert_eq!(raw_status(address, duplicated_encoding.as_bytes(), body), 415);
         assert_eq!(raw_status(address, b"Content-Type: text/plain\r\nContent-Length: 65537\r\n", b""), 415);

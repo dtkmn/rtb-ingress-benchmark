@@ -4,10 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-# The server uses plaintext HTTP/1.1 via HttpServer::bind. Keep the other
-# defaults, excluding unused HTTP/2 and its vulnerable h2 0.3 dependency
-# (RUSTSEC-2026-0258).
-actix-web = { version = "4.19.0", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "compress-zstd", "cookies", "unicode", "compat", "ws"] }
+# The receiver serves plaintext HTTP/1.1 and does not use cookies.
+actix-web = { version = "4.19.0", default-features = false, features = ["macros", "compress-brotli", "compress-gzip", "compress-zstd", "unicode", "compat", "ws"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
 rdkafka = "0.39.0"
