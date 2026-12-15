@@ -18,30 +18,45 @@ cleanup() {
 trap cleanup EXIT
 
 check_receiver() {
-  local requested=$1 effective=$2 pool=$3 address
+  local requested=$1 effective=$2 pool=$3 address port status
   shift 3
   container=$(docker run --pull=never -d -p 127.0.0.1::8080 \
     -e BENCHMARK_DELIVERY_MODE=http-only "$@" "$image")
   address=$(docker port "$container" 8080/tcp)
-  if ! curl -fsS --retry 15 --retry-delay 1 --retry-connrefused --retry-all-errors \
-      --max-time 3 "http://$address/q/health/ready" >/dev/null; then
+  if [[ ! $address =~ ^127[.]0[.]0[.]1:([1-9][0-9]{0,4})$ ]] || (( BASH_REMATCH[1] > 65535 )); then
+    echo "Expected a single Docker port mapping on 127.0.0.1" >&2
+    return 1
+  fi
+  port=${BASH_REMATCH[1]}
+  if ! status=$(curl -q --noproxy '*' -fsS --retry 15 --retry-delay 1 --retry-connrefused --retry-all-errors \
+      --max-time 3 --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:$port/q/health/ready") \
+      || [[ $status != 200 ]]; then
+    echo "Receiver readiness failed (HTTP $status)" >&2
     docker logs --tail 30 "$container" >&2
     return 1
   fi
 
-  python3 - "http://$address" "$lane" "$requested" "$effective" "$pool" <<'PY'
+  python3 - "$port" "$lane" "$requested" "$effective" "$pool" <<'PY'
 import json
 import sys
-from urllib.request import Request, urlopen
+from contextlib import closing
+from http.client import HTTPConnection
 
-base, lane, requested, effective, pool = sys.argv[1:]
-request = Request(base + "/bid-request", b'{"id":"smoke","site":{},"device":{}}',
-                  {"Content-Type": "application/json"})
-with urlopen(request, timeout=5) as response:
-    if response.status != 200 or json.load(response) != {"status": "accepted"}:
-        raise SystemExit("Valid bid was not accepted")
-with urlopen(base + "/benchmark/runtime", timeout=5) as response:
-    state = json.load(response)
+port, lane, requested, effective, pool = sys.argv[1:]
+
+def request_json(method, path, body=None):
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    with closing(HTTPConnection("127.0.0.1", int(port), timeout=5)) as connection:
+        connection.request(method, path, body, headers)
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise SystemExit(f"{path} returned HTTP {response.status}")
+            return json.load(response)
+
+bid = request_json("POST", "/bid-request", b'{"id":"smoke","site":{},"device":{}}')
+if bid != {"status": "accepted"}:
+    raise SystemExit("Valid bid was not accepted")
+state = request_json("GET", "/benchmark/runtime")
 group = state["runtime"]["http_parallelism"]
 if state["lane"] != lane or state["telemetry"]["profile"] != "controlled":
     raise SystemExit("Unexpected receiver or telemetry profile")
