@@ -16,7 +16,10 @@ import static org.hamcrest.Matchers.is;
 class PreparationHttpTest {
     public static class HttpOnlyProfile implements QuarkusTestProfile {
         @Override public Map<String,String> getConfigOverrides() {
-            return Map.of("benchmark.delivery.mode", "http-only", "quarkus.kafka.devservices.enabled", "false", "quarkus.otel.enabled", "false");
+            // Exercise an HTTP deployment smaller than the shared Vert.x pool.
+            return Map.of("benchmark.delivery.mode", "http-only", "quarkus.kafka.devservices.enabled", "false",
+                    "quarkus.otel.enabled", "false", "quarkus.vertx.event-loops-pool-size", "3",
+                    "quarkus.http.io-threads", "1");
         }
     }
     @Inject BidPublisher publisher;

@@ -16,11 +16,11 @@ class RawContractHttpTest {
             int checked = 0;
             for (var fixture : ContractFixtures.cases()) {
                 HttpRequest.Builder request = HttpRequest.newBuilder(URI.create("http://localhost:"+io.restassured.RestAssured.port+"/bid-request")).timeout(Duration.ofSeconds(5));
-                for (var header : fixture.get("request").get("headers")) request.header(header.get("name").asText(),header.get("value").asText());
+                for (var header : fixture.get("request").get("headers")) request.header(header.get("name").asString(),header.get("value").asString());
                 HttpResponse<byte[]> response = client.send(request.POST(HttpRequest.BodyPublishers.ofByteArray(ContractFixtures.body(fixture))).build(),HttpResponse.BodyHandlers.ofByteArray());
-                assertEquals(ContractFixtures.status(fixture),response.statusCode(),fixture.get("id").asText());
+                assertEquals(ContractFixtures.status(fixture),response.statusCode(),fixture.get("id").asString());
                 if (response.statusCode()==200) assertEquals(ContractFixtures.JSON.readTree("{\"status\":\"accepted\"}"),ContractFixtures.JSON.readTree(response.body()));
-                if (response.statusCode()==204) assertEquals(0,response.body().length,fixture.get("id").asText());
+                if (response.statusCode()==204) assertEquals(0,response.body().length,fixture.get("id").asString());
                 checked++;
             }
             assertEquals(52,checked);
@@ -65,15 +65,20 @@ class RawContractHttpTest {
             HttpResponse<byte[]> response=client.send(HttpRequest.newBuilder(URI.create("http://localhost:"+io.restassured.RestAssured.port+"/benchmark/runtime")).GET().build(),HttpResponse.BodyHandlers.ofByteArray());
             assertEquals(200,response.statusCode(),new String(response.body(),StandardCharsets.UTF_8));
             var state=ContractFixtures.JSON.readTree(response.body());assertEquals(1,state.get("schema_version").asInt());
-            assertEquals("controlled",state.get("telemetry").get("profile").asText());
+            assertEquals("controlled",state.get("telemetry").get("profile").asString());
             for (String key:new String[]{"access_log","tracing","trace_export","body_size_metrics","request_latency_histogram"}) assertFalse(state.get("telemetry").get(key).asBoolean(),key);
-            assertEquals(0,state.get("producer").get("instances").asInt());assertEquals("not_applicable",state.get("producer").get("controls").get("linger_ms").get("status").asText());
+            assertEquals(0,state.get("producer").get("instances").asInt());assertEquals("not_applicable",state.get("producer").get("controls").get("linger_ms").get("status").asString());
             assertEquals(Long.parseLong(java.lang.management.ManagementFactory.getPlatformMXBean(
                     com.sun.management.HotSpotDiagnosticMXBean.class).getVMOption("MaxHeapSize").getValue()),
                     state.get("runtime").get("heap").get("vm_max_heap_bytes").asLong());
             assertEquals(Runtime.getRuntime().maxMemory(),state.get("runtime").get("heap").get("max_bytes").asLong());assertFalse(state.get("runtime").get("heap").get("gc").isEmpty());
             assertEquals(0,state.get("pipeline").get("admission_candidates").asInt());
-            assertTrue(state.get("runtime").get("http_parallelism").get("effective").asInt()>0);
+            var parallelism = state.get("runtime").get("http_parallelism");
+            assertEquals("QUARKUS_HTTP_IO_THREADS", parallelism.get("control").asString());
+            assertEquals(RuntimeEvidence.requestedInt("QUARKUS_HTTP_IO_THREADS", 2).toString(),
+                    parallelism.get("requested").asString());
+            assertEquals(3, parallelism.get("event_loop_pool_size").asInt());
+            assertEquals(1, parallelism.get("effective").asInt());
         }
     }
     @Test void conformanceUnauthorizedOrDisabledPathNeverParsesCommands() throws Exception {
