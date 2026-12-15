@@ -1,0 +1,77 @@
+name: Quarkus tests
+
+on:
+  push:
+    paths:
+      - 'services/quarkus-*/**'
+      - 'tests/conformance/corpus.json'
+      - 'docker-compose.yml'
+      - 'infra/db/init/**'
+      - '.java-version'
+      - '.github/workflows/quarkus-tests.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'services/quarkus-*/**'
+      - 'tests/conformance/corpus.json'
+      - 'docker-compose.yml'
+      - 'infra/db/init/**'
+      - '.java-version'
+      - '.github/workflows/quarkus-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      QUARKUS_ANALYTICS_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Require the shared receiver fixtures
+        run: test -s tests/conformance/corpus.json
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version-file: .java-version
+          cache: maven
+          cache-dependency-path: |
+            services/quarkus-*/pom.xml
+            services/quarkus-*/.mvn/wrapper/maven-wrapper.properties
+
+      - name: Bootstrap the shared Maven distribution
+        working-directory: services/quarkus-receiver
+        run: |
+          for delay in 0 10 30 60 120; do
+            sleep "$delay"
+            ./mvnw --version && exit 0
+          done
+          exit 1
+
+      - name: Verify receiver contracts and Kafka delivery
+        working-directory: services/quarkus-receiver
+        run: ./mvnw -B -ntp verify
+
+      - name: Exercise the opt-in fault adapter separately from Kafka
+        working-directory: services/quarkus-receiver
+        env:
+          BENCHMARK_CONFORMANCE: '1'
+        run: |
+          BENCHMARK_CONFORMANCE_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+          export BENCHMARK_CONFORMANCE_TOKEN
+          ./mvnw -B -ntp -Dtest=ConformanceHttpTest test
+
+      - name: Start the project's PostgreSQL service
+        run: docker compose up -d --wait --wait-timeout 120 postgres
+
+      - name: Verify sinker persistence against the shipped schema
+        working-directory: services/quarkus-sinker
+        env:
+          SINKER_TEST_JDBC_URL: jdbc:postgresql://127.0.0.1:5432/postgres
+        run: ./mvnw -B -ntp verify
