@@ -20,6 +20,8 @@
         <lz4-java.version>1.15.0</lz4-java.version>
         <zstd-jni.version>1.6.0-1</zstd-jni.version>
         <surefire-plugin.version>3.6.1</surefire-plugin.version>
+        <skipITs>true</skipITs>
+        <kafka.native.build-args/>
     </properties>
 
     <dependencyManagement>
@@ -30,7 +32,7 @@
                 <artifactId>guava</artifactId>
                 <version>${guava.version}</version>
             </dependency>
-            <!-- Align instrumentation and its incubator modules with the patched 1.67.0 SDK. -->
+            <!-- Keep the instrumentation API and incubating semantic conventions aligned. -->
             <dependency>
                 <groupId>io.opentelemetry.instrumentation</groupId>
                 <artifactId>opentelemetry-instrumentation-bom-alpha</artifactId>
@@ -57,4 +59,48 @@
             </dependency>
         </dependencies>
     </dependencyManagement>
+
+    <profiles>
+        <profile>
+            <id>native</id>
+            <activation>
+                <property>
+                    <name>native</name>
+                </property>
+            </activation>
+            <properties>
+                <quarkus.package.jar.enabled>false</quarkus.package.jar.enabled>
+                <skipITs>false</skipITs>
+                <quarkus.native.enabled>true</quarkus.native.enabled>
+                <quarkus.native.additional-build-args>${kafka.native.build-args}</quarkus.native.additional-build-args>
+                <quarkus.config.locations>native-compatibility.properties</quarkus.config.locations>
+            </properties>
+            <build>
+                <resources>
+                    <resource>
+                        <directory>src/main/resources</directory>
+                    </resource>
+                    <resource>
+                        <directory>../quarkus-parent</directory>
+                        <includes>
+                            <include>native-compatibility.properties</include>
+                        </includes>
+                    </resource>
+                </resources>
+            </build>
+        </profile>
+        <profile>
+            <id>native-aarch64-kafka</id>
+            <activation>
+                <os>
+                    <arch>aarch64</arch>
+                </os>
+            </activation>
+            <properties>
+                <!-- Mandrel 25.0.5.1 inlines Kafka 4.2.2 request and response parsers
+                     into switches exceeding the AArch64 ADR range. Recheck on either upgrade. -->
+                <kafka.native.build-args>-H:+UnlockExperimentalVMOptions,-H:NeverInline=org.apache.kafka.common.requests.*.parse,-H:-UnlockExperimentalVMOptions</kafka.native.build-args>
+            </properties>
+        </profile>
+    </profiles>
 </project>
