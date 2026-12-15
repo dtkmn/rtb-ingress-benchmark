@@ -212,6 +212,9 @@ services:
       - DB_NAME=postgres
       - SINKER_DLQ_ENABLED=${SINKER_DLQ_ENABLED:-false}
       - KAFKA_DLQ_TOPIC=${KAFKA_DLQ_TOPIC:-bids-dlq}
+      # This stack has Prometheus but no OTLP collector.
+      - QUARKUS_OTEL_SDK_DISABLED=${QUARKUS_OTEL_SDK_DISABLED:-true}
+      - QUARKUS_OTEL_EXPORTER_OTLP_ENDPOINT
       - JAVA_TOOL_OPTIONS=-Xmx512m -Xms128m
     ports:
       - "8074:8080"

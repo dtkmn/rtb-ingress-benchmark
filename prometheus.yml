@@ -13,6 +13,11 @@ scrape_configs:
         labels:
           app: 'adtech-service'
 
+  - job_name: 'quarkus-sinker'
+    metrics_path: '/q/metrics'
+    static_configs:
+      - targets: ['quarkus-sinker:8080']
+
   - job_name: 'go-native'
     metrics_path: '/metrics' # Go's metrics path
     static_configs:

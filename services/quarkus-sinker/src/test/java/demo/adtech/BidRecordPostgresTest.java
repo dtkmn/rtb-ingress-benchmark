@@ -45,6 +45,8 @@ class BidRecordPostgresTest {
                         .setProperty("hibernate.connection.username", user)
                         .setProperty("hibernate.connection.password", password)
                         .setProperty("hibernate.default_schema", schema)
+                        // Standalone Hibernate 8 otherwise generates accessors using Byte Buddy.
+                        .setProperty("hibernate.accessor.strategy", "reflection")
                         .setProperty("hibernate.hbm2ddl.auto", "validate");
 
                 BidRequest siteRequest = new BidRequest();
