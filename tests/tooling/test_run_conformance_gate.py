@@ -401,9 +401,10 @@ class GateGuards(unittest.TestCase):
                 path.write_text('#!/bin/sh\n' + version + 'printf "%s\\n" "' + name + '" >> "$F5_FORBIDDEN_MARKER"\nexit 77\n')
                 path.chmod(0o755)
             env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
-                       F5_FORBIDDEN_MARKER=str(marker), OUT_DIR=str(p/'output'), BENCHMARK_VALIDATE_ONLY='0',
+                       F5_FORBIDDEN_MARKER=str(marker), BENCHMARK_VALIDATE_ONLY='0',
                        BENCHMARK_SERVICES='go-receiver', BUILD_IMAGES='0', BENCHMARK_CONFORMANCE='0', BENCHMARK_CONFORMANCE_REPORT='')
-            for shell in ('bash', '/bin/bash'):
+            for index, shell in enumerate(('bash', '/bin/bash')):
+                env['OUT_DIR'] = str(p / f'output-{index}')
                 result = subprocess.run([shell, str(gate.ROOT/'scripts/run-benchmark-matrix.sh')], cwd=gate.ROOT,
                                         env=env, capture_output=True, text=True, timeout=20)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)

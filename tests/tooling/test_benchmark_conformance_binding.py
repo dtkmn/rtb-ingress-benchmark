@@ -31,7 +31,8 @@ class ImageBindingTests(unittest.TestCase):
             self.assertIn('preset=strict-1', result.stdout)
             self.assertFalse(output.exists())
 
-    def run_matrix(self, *, cached=True, report=None, actual=None, services=('go-receiver',), runtime_fail=False):
+    def run_matrix(self, *, cached=True, report=None, actual=None, services=('go-receiver',),
+                   runtime_fail=False, strict=False, stats_fail=False, reuse_output=False):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -41,6 +42,9 @@ class ImageBindingTests(unittest.TestCase):
         commands.mkdir()
         events = root / 'events.jsonl'
         output = root / 'output'
+        if reuse_output:
+            output.mkdir()
+            (output / 'run-meta.txt').write_text('previous run')
         report_path = root / 'cached-report.json'
         if report is None:
             report = {'schema_version': 1, 'status': 'pass', 'passed': True,
@@ -77,6 +81,9 @@ elif name == 'docker':
     event('docker', args=args)
     if args[:1] == ['version'] or args[:2] == ['compose', 'version']: print('fixture-version')
     elif args[:2] == ['compose', 'ps']: print('container-' + args[-1])
+    elif args[:2] == ['compose', 'exec']:
+        if '--list' in args: print('bids-strict-1')
+        if '--describe' in args: print('Topic: bids-strict-1 PartitionCount: 1 ReplicationFactor: 1')
     elif args[:1] == ['inspect']:
         if '--format' in args:
             print('2026-10-15T00:00:00Z' if 'StartedAt' in args[args.index('--format')+1] else 'running')
@@ -85,11 +92,19 @@ elif name == 'docker':
             actual = json.loads(os.environ['BINDING_ACTUAL'])[service]
             print(json.dumps([{'Id': 'c'*64, 'Image': actual,
                                'Config': {'Image': 'benchmark-local:stable-tag'}, 'State': {'Status': 'running'}}]))
-    elif args[:1] == ['stats']: print('{}')
+    elif args[:1] == ['stats']:
+        print('{}')
+        if os.environ['BINDING_STATS_FAIL'] == '1': sys.exit(42)
+        import signal
+        signal.alarm(5)
+        signal.pause()
 elif name == 'curl':
     print('200' if '--write-out' in args else '{}')
 elif name == 'k6':
     event('k6', base_url=os.environ['BASE_URL'], warmup='--quiet' in args)
+    if '--quiet' not in args and os.environ['BINDING_STATS_FAIL'] == '1':
+        import time
+        time.sleep(0.3)  # Let the failed collector exit before the simulated run finishes.
     if '--summary-export' in args: Path(args[args.index('--summary-export')+1]).write_text('{}')
 else:
     raise RuntimeError('Unexpected stub command: ' + name)
@@ -105,11 +120,39 @@ else:
                    BENCHMARK_DELIVERY_MODE='http-only', BENCHMARK_FAIRNESS_PROFILE='fixed-envelope',
                    BENCHMARK_SERVICES=' '.join(services), BENCHMARK_CONFORMANCE_REPORT=str(report_path) if cached else '',
                    BINDING_EVENTS=str(events), BINDING_REPORT=json.dumps(report), BINDING_ACTUAL=json.dumps(actual),
-                   BINDING_REAL_PYTHON=sys.executable, BINDING_RUNTIME_FAIL='1' if runtime_fail else '0')
+                   BINDING_REAL_PYTHON=sys.executable, BINDING_RUNTIME_FAIL='1' if runtime_fail else '0',
+                   BINDING_STATS_FAIL='1' if stats_fail else '0')
+        if strict:
+            for key in ('BENCHMARK_PRESET', 'BENCHMARK_DELIVERY_MODE', 'BENCHMARK_FAIRNESS_PROFILE'):
+                del env[key]
+            env['BINDING_ACTUAL'] = json.dumps({**actual, 'kafka': APPROVED})
         result = subprocess.run(['/bin/bash', str(root / 'scripts/run-benchmark-matrix.sh')], env=env,
                                 capture_output=True, text=True, timeout=20)
         calls = [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
         return result, calls, output, report_path
+
+    def test_default_confirm_uses_one_topic_description_for_validation_and_evidence(self):
+        result, calls, output, _ = self.run_matrix(strict=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('PartitionCount: 1', (output / 'kafka-topic-describe.txt').read_text())
+        self.assertEqual(sum('--describe' in e.get('args', []) for e in calls), 1)
+        self.assertIn('benchmark_preset=strict-1', (output / 'run-meta.txt').read_text())
+        self.assertTrue(any(e['kind'] == 'collate' for e in calls))
+
+    def test_reused_output_cannot_overwrite_an_earlier_run(self):
+        result, calls, output, _ = self.run_matrix(reuse_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('fresh OUT_DIR', result.stderr)
+        self.assertEqual((output / 'run-meta.txt').read_text(), 'previous run')
+        self.assertEqual(calls, [])
+
+    def test_collector_failure_stops_before_ranking(self):
+        result, calls, _, _ = self.run_matrix(stats_fail=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('docker stats', result.stderr)
+        self.assertFalse(any(e['kind'] == 'collate' for e in calls))
+        stops = [e['args'] for e in calls if e.get('args', [])[:2] == ['compose', 'stop']]
+        self.assertEqual(stops, [['compose', 'stop', 'go-receiver']])
 
     def test_cached_and_new_reports_bind_actual_image_before_warmup(self):
         for cached in (True, False):
