@@ -362,6 +362,8 @@ kubectl port-forward -n adtech-demo svc/jaeger 16686:16686
 
 ### Cloud Deployment Notes
 
+For the standard benchmark on a cloud VM, use the [single-host instructions](QUICKSTART.md#performance-testing). The Kubernetes examples below change the deployment and the measured environment.
+
 For deploying to cloud Kubernetes (EKS, AKS, GKE):
 
 1. **Push images to a container registry**:
@@ -411,28 +413,17 @@ BASE_URL=http://localhost:8072 RATE=5000 DURATION=30s PREALLOCATED_VUS=200 MAX_V
 
 ### Run the benchmark from a fresh checkout
 
-Use Bash, Git, Python 3.10+, curl, k6, Docker with Compose and Node.js 24–26 with npm on the host. Start in the repository root. The Kafka checker uses the Node receiver's locked packages even when testing other receivers.
-
-```bash
-npm ci --prefix services/node-receiver --ignore-scripts --no-audit --no-fund
-BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
-```
-
-Validation checks local inputs and renders Compose without starting containers or generating load. For a first run, select one receiver with `BENCHMARK_SERVICES=go-receiver scripts/run-benchmark-matrix.sh`. Use a dedicated Compose project with its ports free. The runner starts and stops the selected services. Find the results under `results/<timestamp>/summary.md`.
-
-The matrix runs the [receiver checks](tests/conformance/README.md) before warmup. The helpers in `scripts/lib/` run automatically.
-
-Run the strict-compatible cross-service `confirm` matrix with the same command and no service filter.
+Follow the [single-host setup and smoke test](QUICKSTART.md#performance-testing) first. One command runs the seven strict-compatible receivers in sequence.
 
 ```bash
 scripts/run-benchmark-matrix.sh
 ```
 
-That is equivalent to:
+The runner builds local images, checks [receiver conformance](tests/conformance/README.md), starts Kafka, and runs k6 against one receiver at a time. It checks the running image, resource settings and shutdown records, then writes `results/<timestamp>/summary.md`. The default `strict-1` preset excludes Spring virtual threads because that receiver cannot enforce a single HTTP lane.
 
-```bash
-BENCHMARK_PRESET=strict-1 scripts/run-benchmark-matrix.sh
-```
+The runner handles Kafka topic setup, receiver checks and result collation automatically. The [offline fixture checker](tests/conformance/README.md#check-the-fixtures-and-tools), [full-stack smoke test](QUICKSTART.md#automated-test), dependency checker and dashboard builder serve separate tasks.
+
+### Other delivery modes and resource settings
 
 Run fire-and-forget mode explicitly:
 
@@ -472,24 +463,7 @@ scripts/run-benchmark-matrix.sh
 
 `spring-virtual-receiver` enables Spring Boot virtual threads, so Spring's own pool-size properties are intentionally not used there. That lane is constrained by the container CPU budget rather than an explicit server worker-count setting.
 
-The matrix defaults to `BENCHMARK_PRESET=strict-1`, which pins the `confirm` path to one HTTP lane where the runtime exposes it, one producer lane, one Kafka partition, an isolated `bids-strict-1` topic, and no fixed retry-count advantage for lanes whose clients expose retry counts. That is the right default if you intend to compare throughput directly.
-
-For the same strict preset explicitly:
-
-```bash
-BENCHMARK_PRESET=strict-1 scripts/run-benchmark-matrix.sh
-```
-
-The strict preset excludes `spring-virtual-receiver` because virtual threads cannot be cleanly reduced to one HTTP execution lane. If you explicitly add that lane under `BENCHMARK_PRESET=strict-1`, the script fails before building receivers.
-
-`fixed-envelope` is still available when you want a deployment-shape experiment: every receiver gets the same CPU and memory budget, but runtime and producer topology can differ. In that profile, the matrix script defaults `BENCHMARK_KAFKA_PRODUCER_POOL_SIZE=2`, so Java and Rust expose two producer lanes by default; Python and Node get two process-local Kafka producers when `HTTP_SERVER_WORKERS=2`; Go currently uses one process-level writer. Treat that as resource-envelope data, not pure language speed.
-
-```bash
-BENCHMARK_PRESET=custom \
-BENCHMARK_FAIRNESS_PROFILE=fixed-envelope \
-BENCHMARK_ENFORCE_PYTHON_RUST_CONFIRM_PARITY=0 \
-scripts/run-benchmark-matrix.sh
-```
+The `fixed-envelope` profile gives each receiver the same CPU and memory budget. With two workers and the default pool size of two, Java and Rust expose two producer lanes, Python and Node use one producer per process, and Go uses one writer. This profile includes Spring virtual threads.
 
 For Java-focused `confirm` experiments, keep producer lanes explicit in the command you publish:
 
@@ -644,13 +618,12 @@ HTTP_SERVER_WORKERS=2 npm start
 ```
 
 ### Rebuild Individual Services
+
 ```bash
-docker-compose build quarkus-receiver
-docker-compose build go-receiver
-docker-compose build python-receiver
-docker-compose build spring-receiver
-docker-compose build node-receiver
+docker compose build go-receiver
 ```
+
+Substitute any service name for a manual Compose build. For the matrix, let the runner build the images so it can verify their source labels.
 
 ## **11\. Dependency Management**
 
