@@ -47,8 +47,8 @@ Before deploying, ensure you have the following tools installed:
 First, build all the Docker images locally:
 
 ```bash
-# Build all images using docker-compose
-docker-compose build
+# Include both groups of application images in the local build
+docker compose --profile receivers --profile pipeline build
 
 # Verify images are built
 docker images | grep -E "quarkus-receiver|go-receiver|rust-receiver|quarkus-sinker"
