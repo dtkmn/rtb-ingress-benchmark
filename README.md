@@ -6,10 +6,9 @@
 
 A living benchmark harness for RTB-style ingress services across popular backend runtimes and frameworks.
 
-## **Latest Published Benchmark Tops**
+## Published historical snapshots
 
-This repo is maintained as a living benchmark harness, not a permanent winner board.
-Published snapshots are curated on meaningful changes, not emitted on a fixed schedule just to keep the dashboard fresh.
+The July 2026 snapshots used the revisions and controls shown below, with average CPU use from periodic samples. The [current benchmark](QUICKSTART.md#performance-testing) defaults to `strict-1` in all three modes and measures CPU seconds from cumulative counters. Compare historical rankings only within each snapshot.
 
 The source of truth for the published dashboard is `site/src/data/site-data.json`.
 Local runs under `results/` are scratch data until their snapshot IDs are explicitly promoted through `site/src/data/published-snapshots.json`.
@@ -51,9 +50,6 @@ Current published takeaways:
 - In the latest published fixed-envelope `enqueue` run, Rust led both CPU-normalized capacity at 27254.87 req/s/core and raw throughput at 37529.38 req/s; Quarkus JVM ranked second by CPU-normalized efficiency at 17280.18 req/s/core.
 - The matched July 4 `http-only` -> `enqueue` delta shows Rust retained 95.51% of raw HTTP-only throughput, Quarkus JVM retained 88.22%, and Node retained 55.15%. That is the point: Kafka-path behavior is not the same question as pure HTTP framework overhead.
 - The published set is still mode-specific: `confirm` is the July 3 strict-1 run at `271b287`, while `http-only` and `enqueue` are the July 4 fixed-envelope runs at `eabb0d0`. Do not collapse them into one universal winner.
-- The Apr 24 local `confirm` run (`20260424-202643`) and the dirty July 3 reconnaissance run (`20260703-122655`) remain exploratory evidence, not published baselines.
-- Cross-mode rank changes were material once Kafka confirmation stayed in the request path; the published dashboard makes those mode-specific rankings much easier to compare cleanly.
-- Raw `req/s avg` is not the primary capacity-planning result. Treat `req/s / measured stack avg core` as the main efficiency ranking, then use raw throughput, memory efficiency, latency, and error rates as guardrails.
 
 Publishing policy:
 
@@ -63,59 +59,43 @@ Publishing policy:
 
 For the published snapshot data, see the GitHub Pages dashboard and the committed dashboard data snapshot in `site/src/data/site-data.json`. For the rules behind these runs, see [docs/BENCHMARK_CONTRACT.md](docs/BENCHMARK_CONTRACT.md). For the timeline, local exploratory notes, and publication policy, see [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md). For the manual MCP-backed seeded API proof, see [docs/MCP_ZAP_SECURITY_GATE.md](docs/MCP_ZAP_SECURITY_GATE.md).
 
-## **1\. Business Case**
+## **1\. What the benchmark measures**
 
-In Real-Time Bidding (RTB), latency equals lost revenue. When traffic spikes, we need to spin up new instances instantly.
+The harness measures HTTP throughput, latency and resource use for synthetic real-time bidding (RTB) requests after warmup. It excludes startup, auction decisions and downstream database writes.
 
-* **Traditional Java (JVM):** Takes 5-15 seconds to start and "warm up" (JIT compilation). We miss thousands of bid requests during this window.
-* **Quarkus Native:** Starts in \<50ms, fully ready to handle peak load. Zero missed revenue during scale-out events.
+## **2\. Delivery modes**
 
-## **2\. The Scenario**
+Each receiver validates `POST /bid-request` and applies the same filters. A valid request with `device.lmt=1` or a `device.ip` starting with `10.10.` returns HTTP 204 without producing a Kafka record. For other valid requests, the meaning of HTTP 200 depends on the mode.
 
-This service acts as the "Frontline Receiver" for RTB requests.
+| Mode | What has completed when the receiver returns HTTP 200? |
+|---|---|
+| `confirm` (default) | The Kafka client has reported success after the partition leader acknowledged the record. |
+| `enqueue` | The receiver has accepted the record into its bounded local queue. Kafka delivery can still fail. |
+| `http-only` | The request has passed validation and filtering. The receiver skips Kafka. |
 
-1. Receives a high-volume stream of POST /bid-request (JSON payloads).
-2. Performs fast validation (is the payload malformed? is the device blocked?).
-3. Pushes valid requests to a Kafka topic for the complex Decision Engine to process.
+The standard Kafka modes both use `acks=1`. Only `confirm` waits for the acknowledgement before returning success.
 
-## **3\. Real-World Data Sample (OpenRTB Simplified)**
+## **3\. Example load request**
 
-We will perform load testing using realistic, albeit simplified, OpenRTB JSON payloads.
+[k6](k6/load-test.js) generates synthetic JSON using a [small subset of OpenRTB](schema/rtb-receiver-v1.schema.json). Send `Content-Type: application/json` and include `id`, `device` and at least one of `site` or `app`. Unknown fields return HTTP 400.
 
 ```json
 {
-  "id": "80ce30c53c16e6ede735f123ef6e32361bfc7b22",
-  "at": 1,
-  "cur": ["USD"],
-  "imp": [
-    {
-      "id": "1",
-      "banner": { "w": 300, "h": 250, "pos": 1 }
-    }
-  ],
-  "site": {
-    "id": "102855",
-    "domain": "espn.com",
-    "cat": ["IAB17"]
-  },
+  "id": "req-1-0",
+  "site": { "id": "site-1", "domain": "cnn.com" },
   "device": {
-    "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X)...",
-    "ip": "123.145.167.10",
-    "os": "iOS",
-    "devicetype": 1
-  },
-  "user": {
-    "id": "55816b39711f9b5acf3b90e313ed29e51665623f"
+    "ip": "1.2.2.1",
+    "ua": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)",
+    "lmt": 0
   }
 }
 ```
 
-[//]: # (## **4\. The "Spike Test" Comparison**)
-
-
 ## **4\. Architecture Overview**
 
 ### System Design
+
+The diagram includes optional components. The standard benchmark sends k6 requests directly to one receiver at a time and leaves the sinker, database and monitoring off.
 
 ```mermaid
 graph TB
@@ -266,7 +246,7 @@ Start Prometheus with `docker compose up -d prometheus` or Kafdrop with `docker 
 
 ## **6\. Kubernetes Deployment**
 
-This project includes a production-ready Helm chart for deploying to any Kubernetes cluster (local or cloud).
+The [Helm chart](helm/rtb-ingress-benchmark) provides a sample Kubernetes deployment. Review the [credentials, image pull policy and resource limits](helm/rtb-ingress-benchmark/values.yaml) before installation.
 
 ### Prerequisites
 - Kubernetes cluster (kind, minikube, EKS, AKS, GKE)
@@ -352,7 +332,7 @@ The Helm chart includes:
 - **Prometheus**: Pod-level metrics collection with Kubernetes service discovery
 - **Jaeger**: Distributed tracing for request flows (HTTP → Kafka → Database)
 - **Health Checks**: Liveness and readiness probes for all services
-- **Resource Limits**: CPU and memory limits configured for production
+- **Resource Limits**: Configurable CPU and memory limits
 
 Access Jaeger UI:
 ```bash
@@ -396,11 +376,11 @@ The benchmark contract lives in [docs/BENCHMARK_CONTRACT.md](docs/BENCHMARK_CONT
 - `BENCHMARK_DELIVERY_MODE=confirm`
 - `BENCHMARK_KAFKA_ACKS=1`
 
-That makes the out-of-the-box run compare HTTP request handling plus Kafka delivery confirmation with one HTTP execution lane, one producer lane, one Kafka partition, and no filtered traffic. The strict preset uses only lanes that can satisfy that topology cleanly and defaults to the isolated Kafka topic `bids-strict-1`.
+All three modes use the same seven receivers with one HTTP execution lane each and no intentionally filtered traffic. Both Kafka modes use one producer lane, one partition on `bids-strict-1`, `acks=1` and zero requested fixed-count retries.
 
 Runtime and framework bumps are triggers for fresh measurements, not automatic leaderboard updates. The runner records git dirty state and the Quarkus platform version; do not promote a snapshot unless it came from a clean worktree and the result is material enough to replace the current published baseline.
 
-For framework-only cost, run `BENCHMARK_PRESET=custom BENCHMARK_DELIVERY_MODE=http-only`. The measured requests skip Kafka. A fresh conformance check still exercises Kafka before timing.
+The `http-only` mode skips Kafka during timing. A fresh conformance check still exercises Kafka before timing.
 
 ## **8\. Load Testing**
 
@@ -413,30 +393,31 @@ BASE_URL=http://localhost:8072 RATE=5000 DURATION=30s PREALLOCATED_VUS=200 MAX_V
 
 ### Run the benchmark from a fresh checkout
 
-Follow the [single-host setup and smoke test](QUICKSTART.md#performance-testing) first. One command runs the seven strict-compatible receivers in sequence.
+Follow the [single-host setup and smoke test](QUICKSTART.md#performance-testing) first. Run one command at a time from the repository root. Use a fresh Compose project name for each run.
 
 ```bash
-scripts/run-benchmark-matrix.sh
+# confirm (default)
+COMPOSE_PROJECT_NAME=rtbconfirm scripts/run-benchmark-matrix.sh
+
+# enqueue
+COMPOSE_PROJECT_NAME=rtbenqueue BENCHMARK_DELIVERY_MODE=enqueue scripts/run-benchmark-matrix.sh
+
+# http-only
+COMPOSE_PROJECT_NAME=rtbhttp BENCHMARK_DELIVERY_MODE=http-only scripts/run-benchmark-matrix.sh
 ```
 
-The runner builds local images, checks [receiver conformance](tests/conformance/README.md), starts Kafka, and runs k6 against one receiver at a time. It checks the running image, resource settings and shutdown records, then writes `results/<timestamp>/summary.md`. The default `strict-1` preset excludes Spring virtual threads because that receiver cannot enforce a single HTTP lane.
+The runner builds local images, checks [receiver conformance](tests/conformance/README.md) and runs k6 against one receiver at a time. It checks the running image, resource settings and shutdown records, then writes `results/<timestamp>/summary.md`. The default `strict-1` preset excludes Spring virtual threads because that receiver cannot enforce a single HTTP lane.
 
 The runner handles Kafka topic setup, receiver checks and result collation automatically. The [offline fixture checker](tests/conformance/README.md#check-the-fixtures-and-tools), [full-stack smoke test](QUICKSTART.md#automated-test), dependency checker and dashboard builder serve separate tasks.
 
 ### Other delivery modes and resource settings
 
-Run fire-and-forget mode explicitly:
+Use `BENCHMARK_PRESET=custom` for the historical `fixed-envelope` profile. This example includes Spring virtual threads and explicitly sets the custom `enqueue` default of `acks=0`. The client can then report success without a broker acknowledgement.
 
 ```bash
-BENCHMARK_PRESET=custom BENCHMARK_DELIVERY_MODE=enqueue scripts/run-benchmark-matrix.sh
-```
-
-`enqueue` now defaults `BENCHMARK_KAFKA_ACKS` to `0` unless you override it explicitly.
-
-Run the pure receiver path without Kafka:
-
-```bash
-BENCHMARK_PRESET=custom BENCHMARK_DELIVERY_MODE=http-only scripts/run-benchmark-matrix.sh
+COMPOSE_PROJECT_NAME=rtbcustom BENCHMARK_PRESET=custom \
+  BENCHMARK_DELIVERY_MODE=enqueue BENCHMARK_KAFKA_ACKS=0 \
+  scripts/run-benchmark-matrix.sh
 ```
 
 Override the default resource budget explicitly when needed:
@@ -510,20 +491,11 @@ This is still a single-broker local stack, so it is not true high availability. 
 
 Each matrix run now produces collated artifacts under `results/<timestamp>/`, including `runs.csv`, `summary.csv`, `summary.md`, `summary.json`, and `mode-comparison.csv` when a compatible opposite-mode run is available.
 
-`summary.md` now includes normalized efficiency views alongside raw throughput, plus a matched HTTP-vs-Kafka delta section when the collator can pair the run with a compatible `http-only` or Kafka-enabled counterpart:
+### Read the results
 
-- `req/s / receiver CPU limit`
-- `req/s / receiver GiB limit`
-- `req/s / measured stack avg core`
-- `req/s / measured stack avg GiB`
-- estimated Kafka-added latency per service
+Open `results/<timestamp>/summary.md` and review each repeat in `runs.csv`. Check failed and filtered requests, dropped iterations and p95/p99 latency before comparing throughput. Read accepted HTTP responses, local admissions and Kafka client completions separately, especially in `enqueue` mode.
 
-Read the result tables in this order:
-
-1. `req/s / measured stack avg core` is the primary result for cost-efficient capacity. It answers how much useful throughput the measured receiver+Kafka stack produced per average CPU core it actually consumed.
-2. `req/s avg` is the raw throughput sanity check. A service can win this by burning more CPU, so do not treat it as the whole story.
-3. `req/s / measured stack avg GiB` is the memory-density check. It matters when instance packing, memory limits, or container density are part of the decision.
-4. p95/p99 latency and non-2xx/non-204 responses are veto metrics. A CPU-efficient result with bad tail latency or errors is not a win.
+The runner divides the HTTP request count by CPU seconds from cumulative Docker counters for the receiver and, in Kafka modes, the broker. The CPU measurement starts after warmup and includes the time spent finishing outstanding work after k6 stops. Compare runs with matching workloads and controls. See the [benchmark contract](docs/BENCHMARK_CONTRACT.md) for details.
 
 To keep the README readable, only the latest verified baseline snapshot should live near the top of this file. Put monthly updates and historical snapshots in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
 
@@ -665,4 +637,4 @@ and can be started manually. CodeQL separately checks the application source cod
 
 ---
 
-*Benchmark disclaimers: Results based on M-series Mac with Docker Desktop. Production results may vary.*
+*The published July 2026 snapshots used an M-series Mac with Docker Desktop.*

@@ -110,6 +110,8 @@ Use a clean Git checkout on a quiet host. On AWS, one isolated Linux EC2 instanc
 
 Install Docker Engine 28+, Docker Compose v2.17+ with BuildKit and Buildx, Bash, Git, Python 3.10+, curl, k6 and Node.js 24–26 with npm. Use the host's native CPU architecture. Keep loopback ports `9092`, `8070`–`8073` and `8075`–`8077` free. If you started the example stack above, [stop it](#clean-up) first.
 
+For CPU measurements, select a Docker context with a local Unix socket and use curl with Unix socket support.
+
 ### 1. Validate the setup
 
 Run these commands in the repository root. The Kafka checker uses the Node receiver's locked packages even when measuring another receiver. Validation checks inputs and renders Compose without starting services or generating traffic.
@@ -133,24 +135,39 @@ Check that the run finishes and writes `results/<timestamp>/summary.md`. If you 
 
 ### 3. Run the standard benchmark
 
-Once the host is idle, use a separate project for the full run. Let the runner build the local images so its conformance checks can verify the source labels.
+Choose one command per run. The runner builds local images and checks all three modes before timing the selected one. Even an `http-only` run needs Kafka for these checks.
 
 ```bash
-COMPOSE_PROJECT_NAME=rtbstandard scripts/run-benchmark-matrix.sh
+# confirm (default) waits for the Kafka leader to acknowledge the record
+COMPOSE_PROJECT_NAME=rtbconfirm scripts/run-benchmark-matrix.sh
+
+# enqueue returns HTTP 200 on local admission without waiting for Kafka
+COMPOSE_PROJECT_NAME=rtbenqueue BENCHMARK_DELIVERY_MODE=enqueue scripts/run-benchmark-matrix.sh
+
+# http-only validates and filters requests without using Kafka during timing
+COMPOSE_PROJECT_NAME=rtbhttp BENCHMARK_DELIVERY_MODE=http-only scripts/run-benchmark-matrix.sh
 ```
 
-The default `strict-1` preset runs Quarkus JVM, Quarkus native, Go, Rust, Python, Spring WebFlux and Node.js in sequence. Each receiver gets a 10-second warmup followed by three 30-second runs with 100 virtual users. In `confirm` mode the receiver waits for the Kafka leader to acknowledge the record on a single partition.
+All three commands default to `BENCHMARK_PRESET=strict-1`. They run Quarkus JVM, Quarkus native, Go, Rust, Python, Spring WebFlux and Node.js in sequence with one HTTP lane and no filtered traffic. Each receiver gets a 10-second warmup followed by three 30-second runs with 100 virtual users.
 
-Check all 21 measured runs in `runs.csv` before interpreting `summary.md`. Review failed requests, filtered responses, dropped iterations, latency tails, CPU samples and whether k6 had headroom. A missing counter does not establish zero. If a required k6 summary or Docker sample file is missing or unreadable, keep the partial evidence and repeat the run in a fresh directory after resolving the cause.
+Both Kafka modes use one producer lane, one partition and `acks=1`. For the older eight-receiver setup with `enqueue` at `acks=0`, see [custom settings](README.md#other-delivery-modes-and-resource-settings). That setup also needs port `8078` for Spring virtual threads.
 
-The runner stops its services. Remove the stopped containers and networks for these example projects when finished. These commands preserve named volumes, so use new project names in both the run and cleanup commands on subsequent runs.
+The default load has no rate cap and can saturate a receiver. If k6 stops early, check the receiver logs before cleanup, for example with `docker compose -p rtbenqueue logs node-receiver`. A `record_capacity` rejection means the receiver filled its queue and refused the request before admission. Discard the incomplete comparison.
+
+For a lighter check, prefix each command with `RATE=100` to schedule 100 requests per second. Use the same rate for every receiver and mode. Check the warmup JSON and measured runs for dropped iterations.
+
+### 4. Check results and clean up
+
+Check all 21 measured runs in `runs.csv` before interpreting `summary.md`. Review failed requests, filtered responses, dropped iterations, latency tails and whether k6 had headroom. In Kafka modes, compare accepted HTTP responses with local admissions and Kafka client completions. See [how to read the results](README.md#read-the-results) for CPU measurement details. Treat missing counters as unknown. If required evidence is missing, fix the cause and repeat in a fresh directory.
+
+The runner stops its services. Remove the stopped containers and networks for the projects you ran. These commands preserve named volumes. Choose new project names for subsequent runs and use those names for cleanup.
 
 ```bash
 docker compose -p rtbsmoke --profile '*' down
-docker compose -p rtbstandard --profile '*' down
+docker compose -p rtbconfirm --profile '*' down
+docker compose -p rtbenqueue --profile '*' down
+docker compose -p rtbhttp --profile '*' down
 ```
-
-See the [benchmark options](README.md#other-delivery-modes-and-resource-settings) for `enqueue`, `http-only` and resource controls. The custom presets also use port `8078` for Spring virtual threads. Fresh conformance checks cover all delivery modes before timing.
 
 ## Troubleshooting
 
