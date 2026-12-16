@@ -376,6 +376,10 @@ func TestAllConformanceFaultsThroughActualHandlers(t *testing.T) {
 							}
 							faultCommand(t, router, action, nil)
 							if fault == "duplicate_completion_callback" {
+								if mode == "confirm" {
+									// Wait for the handler to record the HTTP status before comparing snapshots.
+									actual = receiveFixture(t, response)
+								}
 								before := p.Snapshot()
 								faultCommand(t, router, "duplicate_completion", nil)
 								if !reflect.DeepEqual(before, p.Snapshot()) {
