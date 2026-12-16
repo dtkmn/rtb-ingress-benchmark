@@ -28,7 +28,7 @@ The receiver comparison is only valid when each implementation does the same wor
 
 ## Receiver contract v1 — target specification
 
-Specified 4 October 2026. F2 admission/lifecycle, [F3 input/record parity](BENCHMARK_SEMANTIC_VALIDATION_2026-10-14.md) and [F4 actual-image runtime controls](BENCHMARK_RUNTIME_VALIDATION_2026-10-14.md) are reviewed and complete locally. F3/F4 verify the shared non-fault business subset and declared configuration, including native execution. The reusable v1 fault/workflow gate is implemented in F5; its validation status and completion evidence are recorded in the [execution plan](BENCHMARK_FAIRNESS_PLAN.md). Repeatability remains F6. The [implementation audit](BENCHMARK_FAIRNESS_AUDIT_2026-10-02.md) remains historical discovery evidence. Existing benchmark snapshots have not been revalidated against v1.
+Use this contract to compare receivers under the same workload. For historical results, refer to the contract and settings at the Git revision recorded with each snapshot.
 
 The [input schema](../schema/rtb-receiver-v1.schema.json) and [raw-request corpus](../tests/conformance/corpus.json) accompany this specification. The schema checks decoded input shape; it cannot enforce raw JSON, HTTP headers, filtering, admission or lifecycle rules. The corpus's offline validator checks fixture consistency, not receiver conformance.
 
@@ -83,7 +83,7 @@ After commitment, an SDK failure—even an immediately failed SDK future—is a 
 
 ### Bounds, deadlines and drain
 
-The v1 controlled profile selects these defaults. F2 implements the ownership and capacity mechanisms; the [admission validation](BENCHMARK_ADMISSION_VALIDATION_2026-10-05.md) records their tested boundary. These are policy choices, not optimized performance settings. Any alternative must be declared and matched across lanes before testing.
+The controlled profile uses these limits for consistent comparisons. Individual receivers may perform better with different settings. If you change a limit, document the new value and apply it to every receiver before testing.
 
 | Bound | Per receiver container |
 |---|---|
@@ -113,9 +113,9 @@ Invalid, filtered and HTTP-only requests are not Kafka admission candidates. A c
 
 ### Optional work and conformance gate
 
-The controlled profile disables per-request access/debug logging, distributed tracing/export, body-size metrics and request latency histograms. Retain the aggregate correctness counters above, bounded error diagnostics and lifecycle logs consistently; use the common load generator for timed HTTP latency. Any operational-telemetry comparison is a separately labelled profile with matched scope. The controlled default is selected by `BENCHMARK_TELEMETRY_PROFILE=controlled`. Comparative runs reject other telemetry profiles until a matched operational scope is defined. Quarkus tracing/Micrometer disabling is fixed at build time; Java artifacts reject a runtime attempt to enable operational telemetry. Other optional operational switches do not establish a matched whole-matrix profile. F4 [runtime validation](BENCHMARK_RUNTIME_VALIDATION_2026-10-14.md) supplies actual Linux image evidence; internal Kafka SDK metrics and client costs remain client-specific.
+The controlled profile disables per-request access/debug logging, distributed tracing/export, body-size metrics and request latency histograms. Retain the aggregate correctness counters above, bounded error diagnostics and lifecycle logs consistently; use the common load generator for timed HTTP latency. Any operational-telemetry comparison is a separately labelled profile with matched scope. The controlled default is selected by `BENCHMARK_TELEMETRY_PROFILE=controlled`. Comparative runs reject other telemetry profiles until a matched operational scope is defined. Quarkus tracing/Micrometer disabling is fixed at build time; Java artifacts reject a runtime attempt to enable operational telemetry. Other optional operational switches do not establish a matched whole-matrix profile. Kafka SDK metrics and client costs vary by client.
 
-Every required case must be reported as pass, fail or unsupported for each applicable built lane and mode. An unsupported required behavior blocks that comparative profile; it is not a passing skip. Fault fixtures specify receipt/client/drain events, not sleep-based timing. The F5 gate must observe the actual native binary and broker integration where needed. Until that gate passes, v1 is a specification and fixture set, not evidence of fair competition.
+Report each required case as pass, fail or unsupported for every applicable image and mode. An unsupported required behavior blocks the comparison. Use observed admission, client and drain events to determine the outcome of fault tests. A fixed delay alone cannot establish completion. The conformance gate must exercise the native binary and broker integration where applicable and pass before timing.
 
 ### Runtime evidence retained before timing
 
@@ -164,7 +164,7 @@ Use one mode per run and record it with the results.
 
 `enqueue`
 
-- HTTP `200` requires the bounded receiver-owned local pipeline receipt specified above. F2 implements this receipt separately from SDK dispatch; full v1 conformance remains gated by F4/F5.
+- The receiver returns HTTP `200` only after its bounded pipeline takes ownership of the record. Dispatch to the Kafka client is a separate step.
 - Standard runs use `acks=1` in the background. HTTP success reports local admission. Later delivery can still fail.
 - The custom preset retains `acks=0` for enqueue unless overridden. Client completion at zero acknowledgements cannot prove broker receipt.
 
@@ -313,11 +313,11 @@ Do not publish a whole-matrix `strict-2` profile until every lane has an explici
 
 For Python/Rust `confirm` runs, the matrix fails fast unless `BENCHMARK_FAIRNESS_PROFILE=strict-1`, `HTTP_SERVER_WORKERS=1`, `BENCHMARK_KAFKA_PRODUCER_POOL_SIZE=1`, `BENCHMARK_KAFKA_RETRIES=0`, and `BENCHMARK_KAFKA_TOPIC_PARTITIONS=1`. You can disable that protection with `BENCHMARK_ENFORCE_PYTHON_RUST_CONFIRM_PARITY=0`, but then the result is explicitly not an apples-to-apples throughput comparison. The `strict-1` preset leaves this protection on.
 
-The runner checks strict-1 membership and one HTTP lane in all modes, including custom presets. Kafka modes also require one requested producer lane/partition and zero requested fixed-count retries. Before timing, it captures `/benchmark/runtime` from every serving Node/Python worker and verifies controlled optional work, SDK evidence, live parallelism/producer count, kernel and Docker resource ceilings, queue/deadline bounds and native/JVM heap identity. Topic partition counts are verified against the broker for every Kafka profile. These checks do not establish equivalent SDK retry algorithms or the complete F5 fault gate.
+The `strict-1` fairness profile requires one HTTP lane in every mode, even with the custom preset. Kafka modes also require one producer lane, one partition and zero requested retries for clients with a fixed retry count. Before timing, the runner reads `/benchmark/runtime` from each serving process, including every Node and Python worker. It checks telemetry settings, Kafka client configuration, parallelism, producer counts, kernel and Docker limits, queue bounds, deadlines and native or JVM heap settings. It verifies the partition count against the broker for every Kafka profile. Retry algorithms can still differ across clients. The conformance gate tests failure handling separately.
 
 ## Kafka Publish Mechanics By Lane
 
-The following table describes the local F2–F4 implementations; complete v1 conformance remains F5. In every lane, enqueue success follows an immutable, bounded receiver-owned receipt without waiting for client completion. An immediate client outcome may occur before the HTTP response. Confirm waits for that receipt's client outcome within its HTTP deadline. A background dispatcher submits one logical record per admission and retains ownership through the client outcome. No lane manually aggregates multiple HTTP requests into one application batch. Client batching/retry behavior differs; F4 reports supported controls, constructor arguments and public readback separately.
+In every lane, `enqueue` returns success once the receiver owns an immutable record in its bounded pipeline. The client may finish before the HTTP response, but only `confirm` waits for the client outcome within the HTTP deadline. A background dispatcher submits each admitted record separately and retains ownership until the client reports an outcome. Batching and retries depend on the Kafka client. The runtime report distinguishes supported controls, constructor arguments and settings read back from the client.
 
 | lane | client library | app payload before send | enqueue behavior | `confirm` waits for | client-side batching and queueing notes | notable caveat |
 |---|---|---|---|---|---|---|
@@ -333,7 +333,7 @@ Read this table before inferring language quality from `confirm` mode. Once Kafk
 
 ## HTTP Execution Model By Lane
 
-These services pass the local F3 business checks and use different execution models. Kafka-mode handlers prepare an owned record and obtain a bounded receipt; only confirm waits for its client outcome. Some handlers return reactive types, some block, some default to multiple OS processes, and others use event-loop or thread-pool scheduling. These differences remain part of the measured system. Default topology below is configuration context; the F4 report proves its recorded baseline and changed settings only.
+The receivers use different execution models. Some handlers return reactive types, some block, and others rely on multiple processes, event loops or thread pools. These differences affect the measured request path. The table shows the default topology. Check each receiver’s `*-runtime.json` file for the settings observed during your run.
 
 | lane | HTTP/runtime model | default service topology in this repo | Kafka publish shape in request path | what the request is actually waiting on in `confirm` | why it can behave differently |
 |---|---|---|---|---|---|
