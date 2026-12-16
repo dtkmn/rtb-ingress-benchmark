@@ -20,6 +20,7 @@ PRIMARY_RESULT_KEY = "http_reqs_per_stack_cpu_avg_core_avg"
 RAW_THROUGHPUT_KEY = "http_reqs_rate_avg"
 DATA_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError)
 MODE_COMPARISON_META_KEYS = (
+    "cpu_method",
     "git_sha",
     "git_dirty",
     "uname",
@@ -257,6 +258,54 @@ def summarize_stats(stats_path: Path) -> dict[str, float]:
     }
 
 
+def cpu_window(prefix: Path, container_id: str) -> dict[str, float]:
+    """Measure CPU consumed between the pre-load and settled Docker reads."""
+    def counter(edge):
+        sample = json.loads(Path(f"{prefix}-{edge}.json").read_text())
+        # Docker reports up to nine fractional digits. Python 3.10 expects six.
+        stamp = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), sample["read"])
+        timestamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        ns = sample["cpu_stats"]["cpu_usage"]["total_usage"]
+        if (sample["id"] != container_id or timestamp.tzinfo is None
+                or type(ns) is not int or ns < 0):
+            raise ValueError(f"Invalid CPU counter or container identity at {edge}")
+        return timestamp, ns
+
+    start, before = counter("start")
+    end, after = counter("end")
+    elapsed = (end - start).total_seconds()
+    if elapsed <= 0 or after < before:
+        raise ValueError("Stale or reset Docker CPU counters")
+    seconds = (after - before) / 1e9
+    return {"cpu_seconds": seconds, "cpu_window_seconds": elapsed, "cpu_avg_pct": 100 * seconds / elapsed}
+
+
+def settled_counts(directory: Path, service: str, run: int) -> dict:
+    """Read one settled observation per process. Shared registries omit the PID."""
+    states = json.loads((directory / f"{service}-run-{run:02d}-settled.json").read_text())
+    runtime = json.loads((directory / f"{service}-runtime.json").read_text())
+    pids = [worker["runtime"]["pid"] for worker in runtime]
+    if len(pids) == 1 and service not in ("python-receiver", "node-receiver"):
+        pids = [None]
+    counts = {}
+    for state in states:
+        pid = state.get("pid")
+        if pid not in pids or pid in counts:
+            raise ValueError(f"{service} unexpected worker in run {run}")
+        accepted = state["admitted"]
+        complete = state["client_succeeded"]
+        if (type(accepted) is not int or type(complete) is not int or accepted < 0 or accepted != complete
+                or state["admission_candidates"] != accepted
+                or any(state[k] != 0 for k in ("client_failed", "abandoned_unknown", "outstanding",
+                                               "admission_rejected", "admission_undecided", "preparation_rejected",
+                                               "preparation_count", "outstanding_bytes"))):
+            raise ValueError(f"{service} failed or unsettled deliveries in run {run}")
+        counts[pid] = accepted  # Equal to client_succeeded at every settled boundary.
+    if not counts or len(counts) != len(pids):
+        raise ValueError(f"{service} missing worker in run {run}")
+    return counts
+
+
 def add_derived_metrics(row: dict[str, float | int | str], components: tuple[str, ...]) -> None:
     reqs = float(row["http_reqs_rate"])
 
@@ -274,13 +323,19 @@ def add_derived_metrics(row: dict[str, float | int | str], components: tuple[str
         throughput_per(f"{component}_mem_limit_gib", float(row.get(f"{component}_mem_limit_bytes", 0)) / 1024**3)
 
     # A measured zero contributes to a total. A missing component leaves it unknown.
-    for metric in ("cpu_avg_cores", "mem_avg_bytes"):
+    for metric in ("cpu_avg_cores", "mem_avg_bytes", "cpu_seconds"):
         keys = [f"{component}_{metric}" for component in components]
         if all(key in row for key in keys):
             row[f"stack_{metric}"] = sum(float(row[key]) for key in keys)
 
     for scope in ("receiver", "stack"):
-        throughput_per(f"{scope}_cpu_avg_core", float(row.get(f"{scope}_cpu_avg_cores", 0)))
+        if f"{scope}_cpu_seconds" in row:
+            # k6's rate excludes settlement. Charge the complete counter delta.
+            value = safe_ratio(float(row["http_reqs_count"]), float(row[f"{scope}_cpu_seconds"]))
+            if value is not None:
+                row[f"http_reqs_per_{scope}_cpu_avg_core"] = value
+        else:
+            throughput_per(f"{scope}_cpu_avg_core", float(row.get(f"{scope}_cpu_avg_cores", 0)))
         throughput_per(f"{scope}_mem_avg_gib", float(row.get(f"{scope}_mem_avg_bytes", 0)) / 1024**3)
 
 
@@ -346,6 +401,7 @@ def service_run_rows(results_dir: Path, meta: dict[str, str] | None = None) -> l
     # Historical offline summaries can lack a matrix declaration.
     matrix = meta if "services" in meta or "repeats" in meta else None
     components = ("receiver",) if kafka_enabled_label(meta) == "false" else ("receiver", "kafka")
+    counters = meta.get("cpu_method") == "counter-through-settlement"
 
     for service, run, metrics in run_metrics(results_dir, matrix):
         row: dict[str, float | int | str] = {
@@ -368,6 +424,33 @@ def service_run_rows(results_dir: Path, meta: dict[str, str] | None = None) -> l
         if (count := dropped_iterations(metrics)) is not None:
             row["dropped_iterations"] = count
 
+        if counters:
+            if row["http_reqs_count"] <= 0 or row["http_reqs_rate"] <= 0:
+                raise ValueError(f"{service} run {run} has no measured requests")
+            load_seconds = row["http_reqs_count"] / row["http_reqs_rate"]
+            if meta.get("benchmark_preset") == "strict-1" and row["filtered_responses"] != 0:
+                raise ValueError(f"{service} run {run} filtered requests in the standard workload")
+            before = settled_counts(results_dir, service, run - 1)
+            after = settled_counts(results_dir, service, run)
+            admitted = sum(after.values()) - sum(before.values())
+            expected = row["accepted_responses"] if "kafka" in components else 0
+            if run == 1:
+                warmup = 0
+                if "kafka" in components and meta["warmup_duration"] != "0s":
+                    warm = json.loads((results_dir / f"{service}-warmup.json").read_text())["metrics"]
+                    warmup = metric_value(warm, "accepted_responses", "count")
+                if sum(before.values()) != warmup:
+                    raise ValueError(f"{service} warm-up does not match admissions")
+            if (before.keys() != after.keys() or any(after[p] < before[p] for p in before)
+                    or admitted != expected or row["accepted_responses"] + row["filtered_responses"] != row["http_reqs_count"]):
+                raise ValueError(f"{service} run {run} HTTP and delivery counts disagree")
+            row.update(admitted=admitted, client_succeeded=admitted)
+            if run == int(meta["repeats"]):
+                drain = json.loads((results_dir / f"{service}-drain.json").read_text())
+                if (not drain["passed"] or not drain["aggregate_complete"]
+                        or drain["aggregate"]["client_succeeded"] != sum(after.values())):
+                    raise ValueError(f"{service} final drain differs from the last settled window")
+
         for component in components:
             target = service if component == "receiver" else "kafka"
             limits = inspect_limits(results_dir / f"{target}-container-inspect.json")
@@ -376,6 +459,11 @@ def service_run_rows(results_dir: Path, meta: dict[str, str] | None = None) -> l
                 stats = summarize_stats(path)
                 if matrix and not stats:
                     raise ValueError("no Docker samples")
+                if counters:
+                    inspection = json.loads((results_dir / f"{target}-container-inspect.json").read_text())[0]
+                    stats.update(cpu_window(results_dir / f"{service}-run-{run:02d}-{component}", inspection["Id"]))
+                    if stats["cpu_window_seconds"] + 0.001 < load_seconds:
+                        raise ValueError("CPU counters do not cover the k6 request window")
             except DATA_ERRORS as error:
                 raise ValueError(f"Invalid or missing telemetry {path.name}: {error}") from error
             for key, value in (limits | stats).items():
@@ -721,6 +809,18 @@ def write_summary_markdown(
                 lines.append(f"- **Warning** k6 dropped iterations for `{row['service']}` in the matched `{mode}` run (max per run = {dropped:.0f}).")
 
     current_mode = meta.get("delivery_mode", "unknown")
+    if meta.get("cpu_method") == "counter-through-settlement":
+        lines.extend([
+            "", "## Work per measurement window", "",
+            "Averages exclude warm-up. CPU seconds cover k6 through receiver settlement for the receiver "
+            "and, where enabled, Kafka. Efficiency divides requests by these CPU seconds.",
+            "Client completions track the configured acknowledgement policy. With acks=0 they do not prove broker receipt.",
+            "", "| Service | HTTP 200 | Admitted | Client completions | Stack CPU seconds |",
+            "|---|---:|---:|---:|---:|",
+        ])
+        for row in sorted_rows:
+            lines.append(f"| {row['service']} | {row['accepted_responses_avg']:.2f} | {row['admitted_avg']:.2f} "
+                         f"| {row['client_succeeded_avg']:.2f} | {row['stack_cpu_seconds_avg']:.3f} |")
     if current_mode == "http-only":
         lines.extend(
             [

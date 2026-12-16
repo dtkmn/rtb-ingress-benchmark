@@ -55,7 +55,7 @@ normalize_kafka_acks() {
   esac
 }
 
-# An explicit fairness profile or a non-confirm mode opts into the custom preset.
+# Changing when HTTP completes must not also change the worker or broker topology.
 DELIVERY_MODE="$(lower_value "${BENCHMARK_DELIVERY_MODE:-confirm}")"
 case "$DELIVERY_MODE" in
   confirm|enqueue|http-only) ;;
@@ -64,16 +64,14 @@ esac
 export BENCHMARK_DELIVERY_MODE="$DELIVERY_MODE"
 
 if [[ -z "${BENCHMARK_PRESET:-}" ]]; then
-  if [[ -n "${BENCHMARK_FAIRNESS_PROFILE:-}" || "$DELIVERY_MODE" != confirm ]]; then
-    BENCHMARK_PRESET=custom
-  else
-    BENCHMARK_PRESET=strict-1
-  fi
+  case "$(lower_value "${BENCHMARK_FAIRNESS_PROFILE:-strict-1}")" in
+    strict-1) BENCHMARK_PRESET=strict-1 ;;
+    *) BENCHMARK_PRESET=custom ;;
+  esac
 fi
 BENCHMARK_PRESET="$(lower_value "$BENCHMARK_PRESET")"
 case "$BENCHMARK_PRESET" in
   strict-1)
-    [[ "$DELIVERY_MODE" == confirm ]] || fail_guardrail "BENCHMARK_PRESET=strict-1 requires confirm mode"
     BENCHMARK_FAIRNESS_PROFILE="$(lower_value "${BENCHMARK_FAIRNESS_PROFILE:-strict-1}")"
     [[ "$BENCHMARK_FAIRNESS_PROFILE" == strict-1 ]] || fail_guardrail "BENCHMARK_PRESET=strict-1 requires BENCHMARK_FAIRNESS_PROFILE=strict-1"
     default_topic=bids-strict-1
@@ -94,7 +92,7 @@ if [[ -n "${BENCHMARK_SERVICES:-}" ]]; then
 else
   SERVICES=()
   for service in "${ALL_SERVICES[@]}"; do
-    if [[ "$BENCHMARK_PRESET" == strict-1 && "$service" == spring-virtual-receiver ]]; then
+    if [[ "$BENCHMARK_FAIRNESS_PROFILE" == strict-1 && "$service" == spring-virtual-receiver ]]; then
       continue
     fi
     SERVICES+=("$service")
@@ -142,7 +140,7 @@ else
   default_partitions=3
 fi
 default_acks=1
-if [[ "$DELIVERY_MODE" == enqueue ]]; then default_acks=0; fi
+if [[ "$DELIVERY_MODE" == enqueue && "$BENCHMARK_PRESET" == custom ]]; then default_acks=0; fi
 
 DEFAULT_RECEIVER_PARALLELISM="${BENCHMARK_DEFAULT_PARALLELISM:-$default_workers}"
 export HTTP_SERVER_WORKERS="${HTTP_SERVER_WORKERS:-$DEFAULT_RECEIVER_PARALLELISM}"
@@ -201,10 +199,6 @@ if int(os.environ['BENCHMARK_RECEIVER_STOP_GRACE_SECONDS']) * 1000 < int(os.envi
     sys.exit('benchmark guardrail: receiver stop grace must cover the drain timeout plus 10 seconds for teardown and process exit')
 PY
 
-if [[ "$DELIVERY_MODE" == "enqueue" && "${BENCHMARK_KAFKA_ACKS}" != "0" ]]; then
-  echo "warning: enqueue mode is most comparable with BENCHMARK_KAFKA_ACKS=0; using explicit BENCHMARK_KAFKA_ACKS=${BENCHMARK_KAFKA_ACKS}" >&2
-fi
-
 contains_service() {
   local target="$1" service
   shift
@@ -243,7 +237,7 @@ require_value() {
   fi
 }
 
-validate_confirm_guardrails() {
+validate_profile() {
   if [[ "$BENCHMARK_FAIRNESS_PROFILE" == "strict-1" ]]; then
     require_value "HTTP_SERVER_WORKERS" "$HTTP_SERVER_WORKERS" "1" "strict-1 comparisons"
     require_value "GOMAXPROCS" "$GOMAXPROCS" "1" "strict-1 comparisons"
@@ -254,21 +248,17 @@ validate_confirm_guardrails() {
       require_value "BENCHMARK_KAFKA_RETRIES" "$BENCHMARK_KAFKA_RETRIES" "0" "strict-1 comparisons"
     fi
   fi
-  if [[ "$DELIVERY_MODE" != "confirm" ]]; then
-    return 0
+  if [[ "$BENCHMARK_FAIRNESS_PROFILE" == strict-1 && ("$BENCHMARK_PRESET" == strict-1 || "$DELIVERY_MODE" == confirm) ]]; then
+    require_value "LMT_PERCENT" "$LMT_PERCENT" "0" "the standard workload"
+    require_value "BLOCKED_IP_PERCENT" "$BLOCKED_IP_PERCENT" "0" "the standard workload"
   fi
+  if [[ "$BENCHMARK_PRESET" == strict-1 && "$DELIVERY_MODE" != http-only ]]; then
+    require_value "BENCHMARK_KAFKA_ACKS" "$BENCHMARK_KAFKA_ACKS" "1" "the standard workload (use BENCHMARK_PRESET=custom for other acknowledgements)"
+  fi
+  if [[ "$DELIVERY_MODE" != "confirm" ]]; then return 0; fi
 
   if [[ "$BENCHMARK_KAFKA_ACKS" == "0" ]]; then
     fail_guardrail "confirm mode must wait for broker acknowledgement; BENCHMARK_KAFKA_ACKS=$BENCHMARK_KAFKA_ACKS turns it into fire-and-forget"
-  fi
-
-  if [[ "$BENCHMARK_PRESET" == "strict-1" ]]; then
-    require_value "BENCHMARK_KAFKA_ACKS" "$BENCHMARK_KAFKA_ACKS" "1" "BENCHMARK_PRESET=strict-1"
-  fi
-
-  if [[ "$BENCHMARK_FAIRNESS_PROFILE" == "strict-1" ]]; then
-    require_value "LMT_PERCENT" "$LMT_PERCENT" "0" "strict-1 confirm comparisons"
-    require_value "BLOCKED_IP_PERCENT" "$BLOCKED_IP_PERCENT" "0" "strict-1 confirm comparisons"
   fi
 
   if [[ "$BENCHMARK_ENFORCE_PYTHON_RUST_CONFIRM_PARITY" != "0" ]] \
@@ -279,7 +269,7 @@ validate_confirm_guardrails() {
 }
 
 validate_service_set
-validate_confirm_guardrails
+validate_profile
 
 QUARKUS_RECEIVER_PLATFORM_VERSION=""
 QUARKUS_SINKER_PLATFORM_VERSION=""
@@ -310,13 +300,15 @@ fi
 
 if [[ "$BENCHMARK_VALIDATE_ONLY" == "1" ]]; then
   python3 -m scripts.lib.run_conformance_gate --check-inputs "${gate_args[@]}"
-  echo "Benchmark configuration valid: preset=$BENCHMARK_PRESET fairness_profile=$BENCHMARK_FAIRNESS_PROFILE delivery_mode=$DELIVERY_MODE services=${SERVICES[*]}"
+  echo "Benchmark configuration valid: preset=$BENCHMARK_PRESET fairness_profile=$BENCHMARK_FAIRNESS_PROFILE delivery_mode=$DELIVERY_MODE acks=$BENCHMARK_KAFKA_ACKS services=${SERVICES[*]}"
   exit 0
 fi
 
 if [[ -e "$OUT_DIR/run-meta.txt" || -e "$OUT_DIR/summary.json" ]]; then
   fail_guardrail "Previous benchmark output exists in $OUT_DIR. Choose a fresh OUT_DIR to keep the runs separate."
 fi
+docker_host="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
+[[ "$docker_host" == unix:///* ]] || fail_guardrail "CPU counters require a local Docker Unix socket"
 mkdir -p "$OUT_DIR"
 
 cleanup() {
@@ -475,6 +467,7 @@ validate_conformance_image_binding() {
       "$OUT_DIR/$service-container-inspect.json" "$OUT_DIR/$service-conformance-image-binding.json" <<'PY'
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -500,6 +493,12 @@ try:
             raise ValueError("missing or malformed immutable image/container identity")
     if expected != actual:
         raise ValueError(f"actual timed container image {actual} differs from approved image {expected}")
+    env = inspected[0]["Config"]["Env"]
+    for key in ("BENCHMARK_DELIVERY_MODE", "BENCHMARK_KAFKA_ACKS"):
+        if key == "BENCHMARK_KAFKA_ACKS" and os.environ["BENCHMARK_DELIVERY_MODE"] == "http-only":
+            continue
+        if f"{key}={os.environ[key]}" not in env:
+            raise ValueError(f"timed container {key} differs from the requested setting")
     binding["passed"] = True
 except (OSError, ValueError, KeyError, TypeError) as error:
     binding["errors"].append(str(error))
@@ -533,6 +532,21 @@ capture_and_validate_runtime() {
     fail_guardrail "$service effective configuration or optional-work evidence failed before timing; see runtime-validation.json"
   fi
   docker top "$(container_id_for "$service")" -eo pid,ppid,args >"$OUT_DIR/$service-processes.txt"
+}
+
+# Use the daemon's cumulative CPU counters. The CLI stream can repeat the same
+# CPU sample, so keep it only for peak and memory diagnostics.
+capture_cpu() {
+  local id="$1"
+  [[ "$id" =~ ^[a-f0-9]{64}$ ]] || fail_guardrail "Expected one full container ID"
+  curl -q --fail --silent --show-error --max-time 5 --noproxy '*' \
+    --unix-socket "${docker_host#unix://}" \
+    "http://localhost/containers/$id/stats?stream=false&one-shot=true" > "$2"
+}
+
+capture_settled() {
+  python3 -m scripts.lib.capture_receiver_runtime --settled --base-url "$base_url" \
+    --workers "$process_workers" --timeout "$(( (BENCHMARK_DRAIN_TIMEOUT_MS + 999) / 1000 ))" --output "$1"
 }
 
 # Start and reap each collector in this shell, including on an interrupted run.
@@ -576,6 +590,7 @@ kafka_acks=${BENCHMARK_KAFKA_ACKS}
 kafka_enabled=$(if benchmark_uses_kafka; then echo true; else echo false; fi)
 fairness_profile=$BENCHMARK_FAIRNESS_PROFILE
 telemetry_profile=$BENCHMARK_TELEMETRY_PROFILE
+cpu_method=counter-through-settlement
 native_max_heap_arg=$BENCHMARK_NATIVE_MAX_HEAP
 native_initial_heap_arg=$BENCHMARK_NATIVE_INITIAL_HEAP
 python_rust_confirm_parity_enforced=$BENCHMARK_ENFORCE_PYTHON_RUST_CONFIRM_PARITY
@@ -665,27 +680,34 @@ for service in "${SERVICES[@]}"; do
   if [[ "$WARMUP_DURATION" != "0s" ]]; then
     BASE_URL="$base_url" DURATION="$WARMUP_DURATION" VUS="$VUS" RATE="$RATE" \
       LMT_PERCENT="$LMT_PERCENT" BLOCKED_IP_PERCENT="$BLOCKED_IP_PERCENT" \
-      k6 run --quiet k6/load-test.js >/dev/null
+      k6 run --quiet --summary-export "$OUT_DIR/$service-warmup.json" k6/load-test.js >/dev/null
   fi
+  capture_settled "$OUT_DIR/$service-run-00-settled.json"
 
   for ((run=1; run<=REPEATS; ++run)); do
     run_id="$(printf '%02d' "$run")"
-    receiver_stats_file="$OUT_DIR/$service-run-$run_id-receiver-stats.ndjson"
-    kafka_stats_file="$OUT_DIR/$service-run-$run_id-kafka-stats.ndjson"
-    summary_file="$OUT_DIR/$service-run-$run_id-summary.json"
-    text_file="$OUT_DIR/$service-run-$run_id.txt"
+    prefix="$OUT_DIR/$service-run-$run_id"
 
-    start_stats_capture "$receiver_stats_file" "$receiver_container_id"
+    start_stats_capture "$prefix-receiver-stats.ndjson" "$receiver_container_id"
     if benchmark_uses_kafka; then
-      start_stats_capture "$kafka_stats_file" "$kafka_container_id"
+      start_stats_capture "$prefix-kafka-stats.ndjson" "$kafka_container_id"
+      capture_cpu "$kafka_container_id" "$prefix-kafka-start.json"
     fi
+    capture_cpu "$receiver_container_id" "$prefix-receiver-start.json"
 
     status=0
     BASE_URL="$base_url" DURATION="$DURATION" VUS="$VUS" RATE="$RATE" \
       LMT_PERCENT="$LMT_PERCENT" BLOCKED_IP_PERCENT="$BLOCKED_IP_PERCENT" \
-      k6 run --summary-export "$summary_file" k6/load-test.js \
-      | tee "$text_file" || status=$?
+      k6 run --summary-export "$prefix-summary.json" k6/load-test.js \
+      | tee "$prefix.txt" || status=$?
 
+    if (( status == 0 )); then
+      capture_settled "$prefix-settled.json"
+      capture_cpu "$receiver_container_id" "$prefix-receiver-end.json"
+      if benchmark_uses_kafka; then
+        capture_cpu "$kafka_container_id" "$prefix-kafka-end.json"
+      fi
+    fi
     stop_stats_capture || fail_guardrail "docker stats failed for $service run $run_id. Check the saved samples in $OUT_DIR."
     if (( status != 0 )); then
       exit "$status"

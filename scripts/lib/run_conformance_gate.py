@@ -142,14 +142,32 @@ def require_offsets(offsets, end):
         raise AssertionError('Fresh single-partition actual broker offsets differ')
 
 
+def profile_acks(mode):
+    """Only an enqueue run overrides the gate's standard leader acknowledgements."""
+    if mode == 'http-only':
+        return '0'
+    if mode != 'enqueue' or os.environ.get('BENCHMARK_DELIVERY_MODE', '').lower() != 'enqueue':
+        return '1'
+    value = (os.environ.get('BENCHMARK_KAFKA_ACKS') or '1').lower()
+    value = {'none': '0', 'leader': '1', '-1': 'all'}.get(value, value)
+    if value not in ('0', '1', 'all'):
+        raise ValueError('Expected BENCHMARK_KAFKA_ACKS=0, 1 or all for enqueue')
+    return value
+
+
 def verify_profile_evidence(item, service, mode, faults_enabled, image_id, budget):
     """Re-run validators over retained observations, including records and teardown."""
     info, snapshots = item['runtime_inspection'], item['runtime_snapshots']
     if info.get('Image') != image_id or info.get('Id') != item['container_id']:
         raise AssertionError('Runtime container/image identity differs')
-    env = dict(entry.split('=', 1) for entry in info['Config'].get('Env', []) if '=' in entry)
+    entries = info['Config'].get('Env', [])
+    env = dict(entry.split('=', 1) for entry in entries if '=' in entry)
     if env.get('BENCHMARK_DELIVERY_MODE') != mode or any(s.get('delivery_mode') != mode for s in snapshots):
         raise AssertionError('Runtime delivery mode differs from the profile')
+    if mode != 'http-only':
+        acks = [entry for entry in entries if entry.startswith('BENCHMARK_KAFKA_ACKS=')]
+        if acks != ['BENCHMARK_KAFKA_ACKS=' + profile_acks(mode)]:
+            raise AssertionError('Expected one runtime Kafka acknowledgement setting matching the profile')
     if env.get('BENCHMARK_KAFKA_TOPIC') != item['topic']:
         raise AssertionError('Runtime configured topic differs from the profile')
     checked = runtime.validate(service, snapshots, [info], budget['cpus'], budget['memory_bytes'], 'fixed-envelope', conformance=faults_enabled)
@@ -407,7 +425,7 @@ class Gate:
         env = cfg['services'][service]['environment']
         topic = 'f5-' + service + '-' + mode + '-' + uuid.uuid4().hex[:10]
         env.update(BENCHMARK_DELIVERY_MODE=mode, BENCHMARK_KAFKA_TOPIC=topic,
-                   BENCHMARK_KAFKA_ACKS='0' if mode != 'confirm' or ack_zero else '1',
+                   BENCHMARK_KAFKA_ACKS='0' if ack_zero else profile_acks(mode),
                    KAFKA_BOOTSTRAP_SERVERS='127.0.0.1:65534' if mode == 'http-only' else 'kafka:29092',
                    BENCHMARK_CONFORMANCE='1' if faults else '0',
                    BENCHMARK_CONFORMANCE_TOKEN=self.token if faults else '')
@@ -672,6 +690,10 @@ def main():
         parser.error('Invalid local image tag')
     if len(set(args.services)) != len(args.services):
         parser.error('Services cannot be duplicated')
+    try:
+        profile_acks('enqueue')
+    except ValueError as error:
+        parser.error(str(error))
     for name in (*GATE_FILES, 'scripts/create-kafka-topics.sh', 'docker-compose.yml',
                  'scripts/collate-benchmark-results.py', 'k6/load-test.js'):
         if not (ROOT / name).is_file():
