@@ -1,66 +1,58 @@
 # Quick Start Guide - Kafka KRaft Edition
 
 ## Prerequisites
-- Docker Desktop running
+- Docker Engine 28+ with Docker Compose v2.17+ or a compatible Docker Desktop
 - 8GB+ RAM available
-- Ports available: 8070-8077, 9090, 9092, 3000, 5432, 9000
+- Free loopback ports for the example below are 9092, 8070, 8074 and 5432
 - JDK 25 for local Quarkus development outside Docker (`sdk env` from the repo root if you use SDKMAN)
 
 ## Testing with Docker Compose
 
-### 1. Clean Start
+### 1. Check the local project
+
+Use a trusted machine and synthetic data. Services publish TCP ports only on `127.0.0.1`. Other local processes and containers on the same Docker network can still access them.
+
 ```bash
-# Make sure Docker Desktop is running
-docker ps
-
-# Stop any existing containers
-docker-compose down -v
-
-# Kill any port conflicts
-lsof -ti:9090,3000,16686 | xargs kill -9 2>/dev/null || true
+docker compose --profile '*' ps
 ```
+
+When upgrading an existing stack, run `docker compose --profile '*' down` in this project first. Changing a port mapping or selecting fewer services does not restrict containers already running. Leave the named volumes in place.
 
 ### 2. Start Infrastructure First (Test KRaft)
 ```bash
 # Start just Kafka to verify KRaft works
-docker-compose up -d kafka
+docker compose up -d kafka
 
 # Wait for Kafka to be ready (30-40 seconds)
 sleep 40
 
 # Verify Kafka is running in KRaft mode
-docker-compose logs kafka | grep "KRaft"
+docker compose logs kafka | grep "KRaft"
 # Should see: "Running in KRaft mode..."
 
 # Check topic was created
-docker-compose exec kafka kafka-topics --bootstrap-server localhost:9092 --list
+docker compose exec kafka kafka-topics --bootstrap-server localhost:9092 --list
 # Should see: bids
 ```
 
-### 3. Start Full Stack
+### 3. Start one receiver and the persistence pipeline
+
+Plain `docker compose up` starts Kafka alone. To follow the request through to PostgreSQL, select the JVM receiver and sinker. The sinker starts PostgreSQL automatically.
+
 ```bash
-# Start everything
-docker-compose up -d
-
-# Wait for all services to be healthy (60 seconds)
-sleep 60
-
-# Check status
-docker-compose ps
+docker compose up -d --wait --wait-timeout 180 quarkus-receiver quarkus-sinker
+docker compose ps
 ```
 
 ### 4. Quick Test
 ```bash
 # Test Quarkus Receiver
-curl -X POST http://localhost:8070/bid-request \
+curl --noproxy '*' -X POST http://127.0.0.1:8070/bid-request \
   -H "Content-Type: application/json" \
   -d '{
     "id":"test-1",
-    "impressionId":"imp-1",
-    "price":1.5,
-    "timestamp":"2024-11-18T08:00:00Z",
-    "site":{"id":"site123"},
-    "device":{"ip":"192.168.1.1","lmt":0}
+    "site":{"id":"site123","domain":"example.org"},
+    "device":{"ip":"192.0.2.1","lmt":0}
   }'
 
 # Should return: {"status":"accepted"}
@@ -69,7 +61,7 @@ curl -X POST http://localhost:8070/bid-request \
 ### 5. Verify Data Flow
 ```bash
 # Check messages in Kafka
-docker-compose exec kafka kafka-console-consumer \
+docker compose exec kafka kafka-console-consumer \
   --bootstrap-server localhost:9092 \
   --topic bids \
   --from-beginning \
@@ -77,41 +69,63 @@ docker-compose exec kafka kafka-console-consumer \
   --timeout-ms 5000
 
 # Check database (after ~5 seconds)
-docker-compose exec postgres psql -U user -d postgres \
+docker compose exec postgres psql -U user -d postgres \
   -c "SELECT COUNT(*) FROM bid_records;"
 ```
 
 ## Automated Test
 
-Run the comprehensive test script:
+For a broader smoke test, run the script from the repository root.
 
 ```bash
-chmod +x scripts/test-kraft-stack.sh
 ./scripts/test-kraft-stack.sh
 ```
 
-This will:
-- ✅ Start all services
-- ✅ Test the full receiver set, including Python, Spring Boot, and Node/Fastify
-- ✅ Verify Kafka messages
-- ✅ Check database persistence
-- ✅ Show monitoring URLs
+It starts the two Quarkus receivers, Go, Rust, Python, Spring WebFlux and Node, plus Kafka, the sinker and PostgreSQL. It checks the HTTP responses and displays sample Kafka messages and the database row count.
 
 ## Access Monitoring
 
-Once everything is running:
+Start only the tools you need. Prometheus connects to services on the Compose network. Targets that are offline or have metrics disabled can appear down.
 
-- **Kafdrop** (Kafka UI): http://localhost:9000
-- **Prometheus**: http://localhost:9090
-- **Grafana**: http://localhost:3000
-- **PostgreSQL**: localhost:5432 (user/password: user/password)
+- Run `docker compose up -d kafdrop` for [Kafdrop](http://127.0.0.1:9000).
+- Run `docker compose up -d prometheus` for [Prometheus](http://127.0.0.1:9090).
+
+For [Grafana](http://127.0.0.1:3000), choose a strong, unique password and save it in your password manager. In Bash or Zsh, enter it at the hidden prompt. Compose supplies the secret to Grafana and starts Prometheus as a dependency.
+
+```bash
+printf 'Grafana admin password: '
+read -rs GRAFANA_ADMIN_PASSWORD
+printf '\n'
+GRAFANA_ADMIN_PASSWORD="$GRAFANA_ADMIN_PASSWORD" docker compose up -d grafana
+unset GRAFANA_ADMIN_PASSWORD
+```
+
+Sign in as `admin`. Supply the secret when creating or recreating Grafana, including when enabling the `monitoring` profile. The secret sets the password only on first initialization. Existing volumes retain their account credentials. Change any default password in Grafana itself. Use `http://prometheus:9090` as the data source URL inside Grafana.
 
 ## Performance Testing
 
-```bash
-# Manual k6 run
-BASE_URL=http://localhost:8070 VUS=100 DURATION=30s k6 run k6/load-test.js
+For the matrix, start in the repository root with Git, Bash, Python 3.10+, curl, k6, Docker Compose and Node.js 24–26 with npm. Install the locked packages on the host for the Kafka checker. A fresh conformance check covers all delivery modes, including when timing HTTP only.
 
+```bash
+npm ci --prefix services/node-receiver --ignore-scripts --no-audit --no-fund
+BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
+```
+
+Validation runs without starting containers or generating load.
+
+To try k6 manually, leave the Quarkus receiver from step 3 running on port 8070.
+
+```bash
+BASE_URL=http://127.0.0.1:8070 VUS=100 DURATION=30s k6 run k6/load-test.js
+```
+
+For the benchmark matrix, stop the example stack first with `docker compose --profile '*' down`. Use a dedicated Compose project. The matrix starts and stops the selected services.
+
+Leave these loopback ports free for the default run. The matrix starts Kafka on `9092`, then runs Quarkus JVM (`8070`), Quarkus native (`8071`), Go (`8072`), Rust (`8073`), Python (`8075`), Spring WebFlux (`8076`) and Node.js (`8077`) in sequence. To try one receiver, run `BENCHMARK_SERVICES=go-receiver scripts/run-benchmark-matrix.sh`.
+
+Choose one of the following commands for a full run. The `custom` examples also run Spring virtual threads on port `8078`.
+
+```bash
 # Run the strict-compatible confirm matrix
 scripts/run-benchmark-matrix.sh
 
@@ -149,24 +163,18 @@ BENCHMARK_KAFKA_REQUEST_TIMEOUT_MS=5000 \
 scripts/run-benchmark-matrix.sh
 ```
 
-The default matrix now includes:
-
-- `python-receiver` on port `8075`
-- `spring-receiver` on port `8076`
-- `node-receiver` on port `8077`
-
 ## Troubleshooting
 
 ### Port Already Allocated
 ```bash
-# Find and kill process using the port
-lsof -ti:9090 | xargs kill -9
+# Identify the listener before deciding whether to stop your own service
+lsof -nP -iTCP:9090 -sTCP:LISTEN
 ```
 
 ### Kafka Not Starting
 ```bash
 # Check logs
-docker-compose logs kafka
+docker compose logs kafka
 
 # Look for "Running in KRaft mode..."
 # If you see ZooKeeper errors, you're using old config
@@ -175,30 +183,27 @@ docker-compose logs kafka
 ### Services Not Healthy
 ```bash
 # Check individual service logs
-docker-compose logs quarkus-receiver
-docker-compose logs kafka
+docker compose logs quarkus-receiver
+docker compose logs kafka
 
 # Restart specific service
-docker-compose restart quarkus-receiver
+docker compose restart quarkus-receiver
 ```
 
 ### No Messages in Database
 ```bash
 # Check if sinker is running
-docker-compose logs quarkus-sinker
+docker compose logs quarkus-sinker
 
 # Check if topic exists
-docker-compose exec kafka kafka-topics --bootstrap-server localhost:9092 --list
+docker compose exec kafka kafka-topics --bootstrap-server localhost:9092 --list
 ```
 
 ## Clean Up
 
 ```bash
-# Stop all services
-docker-compose down
-
-# Stop and remove volumes (fresh start)
-docker-compose down -v
+# Stop and remove this project's containers across all profiles, preserving data
+docker compose --profile '*' down
 ```
 
 ## Next Steps

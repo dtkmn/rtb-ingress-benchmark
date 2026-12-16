@@ -222,20 +222,27 @@ graph TB
 ## **5\. Quick Start**
 
 ### Prerequisites
-- Docker & Docker Compose
+- Docker Engine 28 or later with Docker Compose v2.17+ (or Docker Desktop with these versions). [Older engines can expose loopback ports to the local network](https://docs.docker.com/engine/network/port-publishing/).
 - 4GB+ RAM recommended
 
-### Build & Run All Services
+### Start a local receiver
+
+Use synthetic traffic on a trusted machine. Compose publishes TCP ports on `127.0.0.1` only. Processes on the same machine and containers on the project network can still reach the services. Leave HTTP/3 and QUIC off.
+
+Plain `docker compose up` starts only Kafka. Name the services you need and Compose starts their dependencies automatically.
+
 ```bash
-# Build all images (includes Maven/Go/Rust compilation inside Docker)
-docker-compose build
+# Start the two receivers used in the examples below and their shared Kafka broker
+docker compose up -d --build quarkus-receiver go-receiver
 
-# Start the entire stack (Kafka, PostgreSQL, receivers, monitoring)
-docker-compose up
+# Optional persistence through the sinker and PostgreSQL
+docker compose up -d quarkus-sinker
 
-# Or run specific services
-docker-compose up quarkus-receiver kafka postgres
+# Build all application images without starting them
+docker compose --profile receivers --profile pipeline build
 ```
+
+For grouped startup, `receivers` selects all receivers, `pipeline` selects the sinker and PostgreSQL, `monitoring` selects Prometheus and Grafana, and `tools` selects Kafdrop. See the [quick start](QUICKSTART.md) for credentials and cleanup. When upgrading, remove the old project's containers with `docker compose --profile '*' down` before starting the selected services. This preserves named volumes.
 
 ### Test the Endpoints
 
@@ -243,20 +250,19 @@ The four JVM images retain their distroless Java base and include a pinned, stan
 
 ```bash
 # Test Quarkus JVM receiver
-curl -X POST http://localhost:8070/bid-request \
+curl --noproxy '*' -X POST http://127.0.0.1:8070/bid-request \
   -H "Content-Type: application/json" \
-  -d '{"id":"test123","at":1,"imp":[{"id":"1"}]}'
+  -d '{"id":"test123","site":{"domain":"example.org"},"device":{}}'
 
 # Test Go receiver
-curl -X POST http://localhost:8072/bid-request \
+curl --noproxy '*' -X POST http://127.0.0.1:8072/bid-request \
   -H "Content-Type: application/json" \
-  -d '{"id":"test123","at":1,"imp":[{"id":"1"}]}'
+  -d '{"id":"test456","site":{"domain":"example.org"},"device":{}}'
 ```
 
-### Access Monitoring
-- **Kafdrop** (Kafka UI): http://localhost:9000
-- **Grafana**: http://localhost:3000
-- **Prometheus**: http://localhost:9090
+### Optional monitoring
+
+Start Prometheus with `docker compose up -d prometheus` or Kafdrop with `docker compose up -d kafdrop`. Grafana requires login and a `GRAFANA_ADMIN_PASSWORD` secret. Follow the [monitoring instructions](QUICKSTART.md#access-monitoring) before enabling it.
 
 ## **6\. Kubernetes Deployment**
 
@@ -392,7 +398,7 @@ That makes the out-of-the-box run compare HTTP request handling plus Kafka deliv
 
 Runtime and framework bumps are triggers for fresh measurements, not automatic leaderboard updates. The runner records git dirty state and the Quarkus platform version; do not promote a snapshot unless it came from a clean worktree and the result is material enough to replace the current published baseline.
 
-For framework-only cost, run `BENCHMARK_PRESET=custom BENCHMARK_DELIVERY_MODE=http-only`. That mode skips Kafka startup and measures HTTP parsing, validation, filtering, and response handling only.
+For framework-only cost, run `BENCHMARK_PRESET=custom BENCHMARK_DELIVERY_MODE=http-only`. The measured requests skip Kafka. A fresh conformance check still exercises Kafka before timing.
 
 ## **8\. Load Testing**
 
@@ -403,7 +409,20 @@ BASE_URL=http://localhost:8070 VUS=100 DURATION=30s k6 run k6/load-test.js
 BASE_URL=http://localhost:8072 RATE=5000 DURATION=30s PREALLOCATED_VUS=200 MAX_VUS=400 k6 run k6/load-test.js
 ```
 
-Run the strict-compatible cross-service `confirm` matrix with the reproducible wrapper:
+### Run the benchmark from a fresh checkout
+
+Use Bash, Git, Python 3.10+, curl, k6, Docker with Compose and Node.js 24–26 with npm on the host. Start in the repository root. The Kafka checker uses the Node receiver's locked packages even when testing other receivers.
+
+```bash
+npm ci --prefix services/node-receiver --ignore-scripts --no-audit --no-fund
+BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
+```
+
+Validation checks local inputs and renders Compose without starting containers or generating load. For a first run, select one receiver with `BENCHMARK_SERVICES=go-receiver scripts/run-benchmark-matrix.sh`. Use a dedicated Compose project with its ports free. The runner starts and stops the selected services. Find the results under `results/<timestamp>/summary.md`.
+
+The matrix runs the [receiver checks](tests/conformance/README.md) before warmup. The helpers in `scripts/lib/` run automatically.
+
+Run the strict-compatible cross-service `confirm` matrix with the same command and no service filter.
 
 ```bash
 scripts/run-benchmark-matrix.sh
@@ -555,7 +574,7 @@ All services use optimized, multi-stage Dockerfiles:
 
 - **Build stage**: Compiles the application (Maven/Go/Rust)
 - **Runtime stage**: Minimal Alpine-based images with only runtime dependencies
-- **No pre-build required**: `docker-compose build` handles everything
+- **No pre-build required**: `docker compose --profile receivers --profile pipeline build` compiles the applications in Docker
 
 ### Image Size Comparison
 - **Go receiver**: 51.6 MB (Alpine + compiled binary)
@@ -646,10 +665,7 @@ This project uses automated dependency monitoring via GitHub Dependabot across a
 ./scripts/check-dependency-updates.sh quarkus-receiver
 ```
 
-### Documentation
-- **[Dependency Update Guide](docs/DEPENDENCY_UPDATE_GUIDE.md)** - Comprehensive best practices and procedures
-- **[Quick Reference Cheatsheet](docs/DEPENDENCY_UPDATE_CHEATSHEET.md)** - Commands and common tasks
-- **[Dependabot Config](.github/dependabot.yml)** - Automated monitoring configuration
+The checker uses each service's local package tools and stops on a nonzero exit. The Python check syncs the environment from the existing lockfile. `npm outdated` also returns a nonzero status when updates are available. See the [Dependabot configuration](.github/dependabot.yaml) for automated monitoring.
 
 ### Important Guidelines for This Project
 - **Update one service at a time** - This is a benchmark harness where performance matters

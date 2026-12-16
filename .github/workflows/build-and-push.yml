@@ -112,6 +112,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Log in to GitHub Container Registry
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -138,7 +140,15 @@ jobs:
           build-contexts: ${{ matrix.service.build_contexts }}
           file: ${{ matrix.service.path }}/${{ matrix.service.dockerfile }}
           push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          load: ${{ github.event_name == 'pull_request' && startsWith(matrix.service.name, 'quarkus-receiver') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.service.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}
+
+      - name: Verify the packaged Quarkus receiver
+        if: github.event_name == 'pull_request' && startsWith(matrix.service.name, 'quarkus-receiver')
+        env:
+          IMAGE: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+          SERVICE: ${{ matrix.service.name }}
+        run: bash services/quarkus-receiver/test-image.sh "$IMAGE" "$SERVICE"

@@ -1,10 +1,10 @@
 package demo.adtech;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.core.JsonToken;
-import com.fasterxml.jackson.core.StreamReadConstraints;
-import com.fasterxml.jackson.core.StreamReadFeature;
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.core.StreamReadConstraints;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.core.json.JsonFactory;
 import java.nio.ByteBuffer;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
@@ -69,7 +69,7 @@ public final class ReceiverContract {
     private static String property(JsonParser parser) throws Exception {
         JsonToken token = parser.nextToken();
         if (token == JsonToken.END_OBJECT) return null;
-        if (token != JsonToken.FIELD_NAME) throw new Invalid();
+        if (token != JsonToken.PROPERTY_NAME) throw new Invalid();
         String name = parser.currentName();
         scalars(name, MAX_BODY_BYTES);
         if (parser.nextToken() == null) throw new Invalid();
@@ -96,7 +96,7 @@ public final class ReceiverContract {
                 case "ua" -> device.ua = string(parser, true, 4096);
                 case "lmt" -> {
                     if (parser.currentToken() != JsonToken.VALUE_NUMBER_INT && parser.currentToken() != JsonToken.VALUE_NUMBER_FLOAT) throw new Invalid();
-                    device.lmt = lmt(parser.getText());
+                    device.lmt = lmt(parser.getString());
                 }
                 default -> throw new Invalid();
             }
@@ -106,7 +106,7 @@ public final class ReceiverContract {
     private static String string(JsonParser parser, boolean optional, int maximum) throws Exception {
         if (optional && parser.currentToken() == JsonToken.VALUE_NULL) return null;
         if (parser.currentToken() != JsonToken.VALUE_STRING) throw new Invalid();
-        String value = parser.getText(); scalars(value, maximum); return value;
+        String value = parser.getString(); scalars(value, maximum); return value;
     }
     private static void scalars(String value, int maximum) {
         int count = 0;

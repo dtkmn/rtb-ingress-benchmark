@@ -1,6 +1,5 @@
 package demo.adtech;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -12,6 +11,8 @@ import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -29,7 +30,7 @@ public class BidPublisher {
     BenchmarkSettings benchmarkSettings;
 
     @Inject
-    ObjectMapper objectMapper;
+    JsonMapper jsonMapper;
 
     @ConfigProperty(name = "kafka.bootstrap.servers", defaultValue = "localhost:9092")
     String bootstrapServers;
@@ -147,7 +148,7 @@ public class BidPublisher {
     public java.util.Map<String,Object> producerRuntime() { var evidence=producerEvidence==null?ProducerEvidence.absent(producerPoolSize):producerEvidence.snapshot(producers.size());return conformance==null?evidence:conformance.transportMetadata(evidence); }
     public ConformanceAdapter conformance() { return conformance; }
     public CompletionStage<Void> publish(BidRequest request, OwnedPipeline.Preparation preparation) {
-        return pipeline.publish(request.id, () -> objectMapper.writeValueAsBytes(request), benchmarkSettings.isConfirmDeliveryMode(), preparation);
+        return pipeline.publish(request.id, () -> jsonMapper.writeValueAsBytes(request), benchmarkSettings.isConfirmDeliveryMode(), preparation);
     }
     void onShutdown(@jakarta.enterprise.event.Observes io.quarkus.runtime.ShutdownEvent event) { close(); }
     @PreDestroy
@@ -155,8 +156,8 @@ public class BidPublisher {
         if (pipeline == null) return;
         try { pipeline.close(); }
         finally {
-            try { LOG.infof("BENCHMARK_DRAIN %s", objectMapper.writeValueAsString(pipeline.drainEvidence())); }
-            catch (com.fasterxml.jackson.core.JsonProcessingException failure) { LOG.error("Cannot encode final drain evidence", failure); }
+            try { LOG.infof("BENCHMARK_DRAIN %s", jsonMapper.writeValueAsString(pipeline.drainEvidence())); }
+            catch (JacksonException failure) { LOG.error("Cannot encode final drain evidence", failure); }
         }
     }
 

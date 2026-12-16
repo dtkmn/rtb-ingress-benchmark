@@ -62,14 +62,14 @@ The Helm chart has been updated with KRaft configuration:
 ### Quick Test
 
 ```bash
-# Start the stack
-docker-compose up -d
+# Start Kafka only
+docker compose up -d kafka
 
 # Wait for Kafka to be ready
 sleep 45
 
 # Verify Kafka is running
-docker-compose exec kafka kafka-topics --bootstrap-server localhost:9092 --list
+docker compose exec kafka kafka-topics --bootstrap-server localhost:9092 --list
 
 # Should see: bids and bids-dlq
 ```
@@ -82,12 +82,7 @@ Run the automated test script:
 ./scripts/test-kraft-stack.sh
 ```
 
-This will:
-1. ✅ Start all services
-2. ✅ Verify Kafka topic creation
-3. ✅ Test all 4 receiver services
-4. ✅ Confirm messages in Kafka
-5. ✅ Check database persistence
+The script starts its seven receivers, the sinker, Kafka and PostgreSQL. It checks topic availability and receiver responses, then displays sample Kafka messages and the database row count. Monitoring and Kafdrop stay off unless started separately.
 
 ## Migration Checklist
 
@@ -106,12 +101,7 @@ This will:
 ## Known Issues & Solutions
 
 ### Issue: Port Conflicts
-**Problem**: Prometheus/Jaeger ports conflict with Kubernetes port-forwards  
-**Solution**: Kill port-forwards before starting docker-compose
-```bash
-lsof -ti:9090 | xargs kill -9
-lsof -ti:16686 | xargs kill -9
-```
+If a Kubernetes port-forward already uses port 9090, leave the optional Compose Prometheus service offline or stop your port-forward in its own terminal.
 
 ### Issue: Docker Daemon Not Running
 **Problem**: `Cannot connect to the Docker daemon`  

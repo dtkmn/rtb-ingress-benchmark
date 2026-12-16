@@ -14,15 +14,22 @@ WORKDIR /build
 # Copy Maven wrapper and pom.xml first for better layer caching
 COPY mvnw mvnw.cmd ./
 COPY .mvn .mvn
+# Cache the wrapper distribution independently of POM changes. Give rate limits time to clear.
+RUN for delay in 0 10 30 60 120; do \
+      if [ "$delay" -gt 0 ]; then echo "Retrying Maven bootstrap in ${delay}s"; sleep "$delay"; fi; \
+      MVNW_VERBOSE=true ./mvnw --version && exit 0; \
+    done; \
+    exit 1
+
 COPY --from=quarkus-parent /pom.xml /quarkus-parent/pom.xml
 COPY pom.xml ./
 
-# Retry transient Maven distribution/repository failures; retain bootstrap diagnostics.
+# Retry repository failures during dependency resolution only.
 RUN for attempt in 1 2 3; do \
-      MVNW_VERBOSE=true ./mvnw dependency:go-offline -B && exit 0; \
+      ./mvnw dependency:go-offline -B -ntp && exit 0; \
       if [ "$attempt" -lt 3 ]; then \
-        echo "Retrying Maven bootstrap/dependency download ($attempt/3)"; \
-        sleep 5; \
+        echo "Retrying Maven dependency download ($attempt/3)"; \
+        sleep "$((attempt * 15))"; \
       fi; \
     done; \
     exit 1

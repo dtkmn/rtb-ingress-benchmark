@@ -6,7 +6,9 @@ import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.kafka.InjectKafkaCompanion;
 import io.quarkus.test.kafka.KafkaCompanionResource;
 import io.smallrye.reactive.messaging.kafka.companion.KafkaCompanion;
+import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -14,6 +16,7 @@ import org.junit.jupiter.api.TestInstance;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 
 import static io.restassured.RestAssured.given;
 import static org.hamcrest.CoreMatchers.is;
@@ -43,6 +46,10 @@ class BidReceiverResourceTest {
     @Test
     @DisplayName("Valid bid request should return 200 OK and be sent to Kafka")
     void testValidBidRequest() {
+        // The app test also writes to this single-partition topic. Read this bid
+        // from its own offset without waiting for a consumer group rebalance.
+        var partition = new TopicPartition("bids", 0);
+        long nextOffset = companion.offsets().get(partition, OffsetSpec.latest()).offset();
         String validBidJson = """
             {
                 "id": "test-bid-123",
@@ -74,12 +81,13 @@ class BidReceiverResourceTest {
         // Verify message was sent to Kafka
         List<ConsumerRecord<String, String>> records = companion
                 .consume(String.class, String.class)
-                .fromTopics("bids", 1)
+                .fromOffsets(Map.of(partition, nextOffset), 1)
                 .awaitCompletion(Duration.ofSeconds(10))
                 .getRecords();
 
         assertEquals(1, records.size());
-        assertTrue(records.get(0).value().contains("test-bid-123"));
+        assertEquals("test-bid-123", records.get(0).key());
+        assertEquals(ContractFixtures.JSON.readTree(validBidJson), ContractFixtures.JSON.readTree(records.get(0).value()));
     }
 
     @Test

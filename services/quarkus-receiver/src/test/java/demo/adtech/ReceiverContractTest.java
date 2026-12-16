@@ -8,7 +8,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ReceiverContractTest {
     @TestFactory Stream<DynamicTest> sharedNonfaultCorpusAndCanonicalValues() throws Exception {
-        return ContractFixtures.cases().stream().map(fixture -> DynamicTest.dynamicTest(fixture.get("id").asText(), () -> {
+        return ContractFixtures.cases().stream().map(fixture -> DynamicTest.dynamicTest(fixture.get("id").asString(), () -> {
             int status;
             BidRequest request = null;
             if (!ReceiverContract.supportedHeaders(ContractFixtures.headers(fixture,"Content-Type"), ContractFixtures.headers(fixture,"Content-Encoding"))) status = 415;
@@ -21,7 +21,7 @@ class ReceiverContractTest {
             assertEquals(ContractFixtures.status(fixture), status);
             if (status == 200) {
                 var record = fixture.get("expectations").get("confirm").get("record");
-                assertEquals(record.get("key").asText(), request.id);
+                assertEquals(record.get("key").asString(), request.id);
                 assertEquals(record.get("value"), ContractFixtures.JSON.readTree(ContractFixtures.JSON.writer().writeValueAsBytes(request)));
             }
         }));

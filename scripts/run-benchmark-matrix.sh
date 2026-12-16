@@ -172,6 +172,7 @@ case "$BENCHMARK_VALIDATE_ONLY" in
   0|1) ;;
   *) fail_guardrail "BENCHMARK_VALIDATE_ONLY must be 0 or 1; got $BENCHMARK_VALIDATE_ONLY" ;;
 esac
+[[ "$REPEATS" =~ ^[1-9][0-9]{0,9}$ && "$REPEATS" -le 2147483647 ]] || fail_guardrail "REPEATS must be a positive 32-bit integer"
 
 default_kafka_acks_for_mode() {
   case "$DELIVERY_MODE" in
@@ -299,31 +300,15 @@ if [[ "$DELIVERY_MODE" == "enqueue" && "${BENCHMARK_KAFKA_ACKS}" != "0" ]]; then
   echo "warning: enqueue mode is most comparable with BENCHMARK_KAFKA_ACKS=0; using explicit BENCHMARK_KAFKA_ACKS=${BENCHMARK_KAFKA_ACKS}" >&2
 fi
 
-service_is_enabled() {
-  local target="$1"
-  local service
-  for service in "${SERVICES[@]}"; do
+contains_service() {
+  local target="$1" service
+  shift
+  for service in "$@"; do
     if [[ "$service" == "$target" ]]; then
       return 0
     fi
   done
   return 1
-}
-
-known_service() {
-  local service="$1"
-  case "$service" in
-    quarkus-receiver|quarkus-receiver-native|go-receiver|rust-receiver|python-receiver|spring-receiver|spring-virtual-receiver|node-receiver) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-strict_1_supported_service() {
-  local service="$1"
-  case "$service" in
-    quarkus-receiver|quarkus-receiver-native|go-receiver|rust-receiver|python-receiver|spring-receiver|node-receiver) return 0 ;;
-    *) return 1 ;;
-  esac
 }
 
 strict_1_unsupported_reason() {
@@ -345,11 +330,11 @@ validate_service_set() {
 
   local service
   for service in "${SERVICES[@]}"; do
-    if ! known_service "$service"; then
+    if ! contains_service "$service" "${ALL_SERVICES[@]}"; then
       fail_guardrail "Unknown service in BENCHMARK_SERVICES: $service"
     fi
 
-    if [[ "$BENCHMARK_FAIRNESS_PROFILE" == "strict-1" ]] && ! strict_1_supported_service "$service"; then
+    if [[ "$BENCHMARK_FAIRNESS_PROFILE" == "strict-1" ]] && ! contains_service "$service" "${STRICT_1_SERVICES[@]}"; then
       fail_guardrail "$service cannot satisfy BENCHMARK_FAIRNESS_PROFILE=strict-1 cleanly: $(strict_1_unsupported_reason "$service")"
     fi
   done
@@ -394,8 +379,8 @@ validate_confirm_guardrails() {
   fi
 
   if [[ "$BENCHMARK_ENFORCE_PYTHON_RUST_CONFIRM_PARITY" != "0" ]] \
-    && service_is_enabled python-receiver \
-    && service_is_enabled rust-receiver; then
+    && contains_service python-receiver "${SERVICES[@]}" \
+    && contains_service rust-receiver "${SERVICES[@]}"; then
     require_value "BENCHMARK_FAIRNESS_PROFILE" "$BENCHMARK_FAIRNESS_PROFILE" "strict-1" "Python/Rust confirm throughput parity"
     require_value "HTTP_SERVER_WORKERS" "$HTTP_SERVER_WORKERS" "1" "Python/Rust confirm throughput parity"
     require_value "BENCHMARK_KAFKA_PRODUCER_POOL_SIZE" "$BENCHMARK_KAFKA_PRODUCER_POOL_SIZE" "1" "Python/Rust confirm throughput parity"
@@ -421,12 +406,23 @@ fi
 GIT_DIRTY="$(git_dirty_state)"
 GIT_CHANGED_FILES="$(git_changed_files)"
 
+for tool in curl docker k6; do
+  command -v "$tool" >/dev/null || fail_guardrail "$tool is required on the benchmark host"
+done
+
+gate_args=(--services "${SERVICES[@]}")
+if [[ -n "$BENCHMARK_CONFORMANCE_REPORT" ]]; then
+  gate_args+=(--verify-report "$BENCHMARK_CONFORMANCE_REPORT")
+else
+  gate_args+=(--output "$OUT_DIR/conformance")
+  if [[ "$BUILD_IMAGES" != "0" ]]; then gate_args+=(--build); fi
+fi
+
 if [[ "$BENCHMARK_VALIDATE_ONLY" == "1" ]]; then
+  python3 -m scripts.lib.run_conformance_gate --check-inputs "${gate_args[@]}"
   echo "Benchmark configuration valid: preset=$BENCHMARK_PRESET fairness_profile=$BENCHMARK_FAIRNESS_PROFILE delivery_mode=$DELIVERY_MODE services=${SERVICES[*]}"
   exit 0
 fi
-
-command -v curl >/dev/null 2>&1 || fail_guardrail "curl is required for receiver readiness checks from the benchmark host"
 
 mkdir -p "$OUT_DIR"
 
@@ -645,11 +641,11 @@ capture_and_validate_runtime() {
   case "$service" in
     node-receiver|python-receiver) workers="$HTTP_SERVER_WORKERS" ;;
   esac
-  if ! python3 scripts/capture-receiver-runtime.py --base-url "$base_url" --workers "$workers" \
+  if ! python3 -m scripts.lib.capture_receiver_runtime --base-url "$base_url" --workers "$workers" \
       --output "$OUT_DIR/$service-runtime.json"; then
     fail_guardrail "$service running configuration could not be captured; timed work has not started"
   fi
-  if ! python3 scripts/validate-receiver-runtime.py --service "$service" \
+  if ! python3 -m scripts.lib.validate_receiver_runtime --service "$service" \
       --runtime "$OUT_DIR/$service-runtime.json" --inspect "$OUT_DIR/$service-container-inspect.json" \
       --cpus "${BENCHMARK_RECEIVER_CPUS:-2.0}" --memory "${BENCHMARK_RECEIVER_MEMORY:-768m}" \
       ${cpuset_args[@]+"${cpuset_args[@]}"} \
@@ -737,20 +733,11 @@ kafka_memory=${BENCHMARK_KAFKA_MEMORY:-1g}
 kafka_cpuset=${BENCHMARK_KAFKA_CPUSET:-}
 EOF
 
-if [[ -n "$BENCHMARK_CONFORMANCE_REPORT" ]]; then
-  if ! python3 scripts/run-conformance-gate.py --services "${SERVICES[@]}" \
-      --verify-report "$BENCHMARK_CONFORMANCE_REPORT"; then
+if ! python3 -m scripts.lib.run_conformance_gate "${gate_args[@]}"; then
+  if [[ -n "$BENCHMARK_CONFORMANCE_REPORT" ]]; then
     fail_guardrail "matching immutable-image conformance evidence failed; timed work has not started"
   fi
-else
-  conformance_build_args=()
-  if [[ "$BUILD_IMAGES" != "0" ]]; then
-    conformance_build_args=(--build)
-  fi
-  if ! python3 scripts/run-conformance-gate.py --services "${SERVICES[@]}" \
-      ${conformance_build_args[@]+"${conformance_build_args[@]}"} --output "$OUT_DIR/conformance"; then
-    fail_guardrail "required built-image conformance failed; timed work has not started; see $OUT_DIR/conformance"
-  fi
+  fail_guardrail "required built-image conformance failed; timed work has not started; see $OUT_DIR/conformance"
 fi
 
 trap cleanup EXIT
@@ -793,7 +780,7 @@ for service in "${SERVICES[@]}"; do
     kafka_container_id="$(container_id_for kafka)"
   fi
 
-  for run in $(seq 1 "$REPEATS"); do
+  for ((run=1; run<=REPEATS; ++run)); do
     run_id="$(printf '%02d' "$run")"
     receiver_stats_file="$OUT_DIR/$service-run-$run_id-receiver-stats.ndjson"
     kafka_stats_file="$OUT_DIR/$service-run-$run_id-kafka-stats.ndjson"
@@ -828,7 +815,7 @@ for service in "${SERVICES[@]}"; do
   case "$service" in
     node-receiver|python-receiver) drain_workers="$HTTP_SERVER_WORKERS" ;;
   esac
-  if ! python3 scripts/validate-receiver-drain.py "$OUT_DIR/$service-drain.log" \
+  if ! python3 -m scripts.lib.validate_receiver_drain "$OUT_DIR/$service-drain.log" \
       --expected-workers "$drain_workers" --output "$OUT_DIR/$service-drain.json" >/dev/null; then
     fail_guardrail "$service drain/delivery evidence failed; see $OUT_DIR/$service-drain.json and $OUT_DIR/$service-drain.log"
   fi

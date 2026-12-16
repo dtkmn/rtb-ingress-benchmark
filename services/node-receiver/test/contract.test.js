@@ -83,6 +83,27 @@ test('all 52 raw corpus cases pass in all three HTTP modes; selected Kafka inten
   }
 });
 
+test('JSON charset whitespace is accepted without masking invalid or duplicate headers', async () => {
+  const sent = [];
+  const publisher = { async start() {}, async stop() {}, async publish(record) { sent.push(record.key.toString()); } };
+  const server = await buildServer({ settings: settings('confirm'), logger: false, publisher });
+  try {
+    await server.listen({ host: '127.0.0.1', port: 0 });
+    const port = server.server.address().port;
+    const body = Buffer.from('{"id":"boundary","site":{},"device":{}}');
+    const type = { name: 'Content-Type', value: 'application/json ; charset = "utf-8"' };
+    const encoding = { name: 'Content-Encoding', value: 'IDENTITY' };
+    assert.equal((await send(port, [type, encoding], body)).status, 200);
+    for (const headers of [[type, type], [type, encoding, encoding],
+      [{ ...type, value: 'application/json ; charset = utf-16' }],
+      [{ ...type, value: type.value + '; version=1' }]]) {
+      assert.equal((await send(port, headers, body)).status, 415);
+    }
+    assert.deepEqual(sent, ['boundary']);
+    assert.equal(server.pipeline.snapshot().admission_candidates, 1);
+  } finally { await server.close(); }
+});
+
 test('unknown-length reader enforces actual bytes after header precedence', async () => {
   const server = await buildServer({ settings: settings('http-only'), logger: false });
   try {

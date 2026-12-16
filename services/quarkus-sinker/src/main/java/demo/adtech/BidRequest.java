@@ -1,12 +1,14 @@
 package demo.adtech;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import java.util.List;
+import io.quarkus.runtime.annotations.RegisterForReflection;
 
 // This is the POJO from the Kafka topic.
 // We must duplicate this from the 'bid-receiver' project.
 // (In a monorepo, this would be in a shared 'common-types' module)
 // We add @JsonIgnoreProperties to avoid errors if the receiver adds new fields
+// The Kafka Streams topology constructs its Jackson serde directly.
+@RegisterForReflection
 @JsonIgnoreProperties(ignoreUnknown = true)
 public class BidRequest {
     public String id;

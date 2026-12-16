@@ -11,17 +11,6 @@
 
     <artifactId>quarkus-sinker</artifactId>
 
-    <dependencyManagement>
-        <dependencies>
-            <!-- Quarkus 3.40's JVM metrics recorder uses the 2.28 JFR adapter API. -->
-            <dependency>
-                <groupId>io.opentelemetry.instrumentation</groupId>
-                <artifactId>opentelemetry-runtime-telemetry</artifactId>
-                <version>2.33.1-alpha</version>
-            </dependency>
-        </dependencies>
-    </dependencyManagement>
-
     <dependencies>
         <!-- 1. Kafka Streams: The "smart consumer" library -->
         <dependency>
@@ -50,10 +39,6 @@
         <dependency>
             <groupId>io.quarkus</groupId>
             <artifactId>quarkus-opentelemetry</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>io.opentelemetry</groupId>
-            <artifactId>opentelemetry-exporter-sender-okhttp</artifactId>
         </dependency>
         <dependency>
             <groupId>io.micrometer</groupId>
@@ -127,7 +112,7 @@
         </plugins>
     </build>
 
-    <!-- Native Profile for building the native image -->
+    <!-- The parent configures native packaging for both Quarkus services. -->
     <profiles>
         <profile>
             <id>native</id>
@@ -157,9 +142,6 @@
                     </plugin>
                 </plugins>
             </build>
-            <properties>
-                <quarkus.package.type>native</quarkus.package.type>
-            </properties>
         </profile>
     </profiles>
 </project>

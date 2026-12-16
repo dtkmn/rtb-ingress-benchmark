@@ -333,19 +333,24 @@ def add_duration_percentiles(row: dict[str, float | int | str], metrics: dict) -
             row[f"http_req_duration_{percentile}_ms"] = float(value)
 
 
+def run_metrics(results_dir: Path):
+    for summary_file in sorted(results_dir.glob("*-run-*-summary.json")):
+        match = RUN_FILE_RE.match(summary_file.name)
+        if match:
+            yield match["service"], int(match["run"]), json.loads(summary_file.read_text())["metrics"]
+
+
+def dropped_iterations(metrics: dict) -> int | None:
+    metric = metrics.get("dropped_iterations", {})
+    count = metric.get("values", metric).get("count")
+    return int(count) if count is not None else None
+
+
 def service_run_rows(results_dir: Path) -> list[dict[str, float | int | str]]:
     rows: list[dict[str, float | int | str]] = []
     kafka_limits = inspect_limits(results_dir / "kafka-container-inspect.json")
 
-    for summary_file in sorted(results_dir.glob("*-run-*-summary.json")):
-        match = RUN_FILE_RE.match(summary_file.name)
-        if not match:
-            continue
-
-        service = match.group("service")
-        run = int(match.group("run"))
-        metrics = json.loads(summary_file.read_text())["metrics"]
-
+    for service, run, metrics in run_metrics(results_dir):
         row: dict[str, float | int | str] = {
             "service": service,
             "run": run,
@@ -363,6 +368,8 @@ def service_run_rows(results_dir: Path) -> list[dict[str, float | int | str]]:
         }
 
         add_duration_percentiles(row, metrics)
+        if (count := dropped_iterations(metrics)) is not None:
+            row["dropped_iterations"] = count
 
         receiver_limits = inspect_limits(results_dir / f"{service}-container-inspect.json")
         receiver_stats = summarize_stats(results_dir / f"{service}-run-{run:02d}-receiver-stats.ndjson")
@@ -421,6 +428,13 @@ def load_summary_rows(results_dir: Path) -> list[dict[str, float | int | str]]:
         payload = json.loads(summary_path.read_text())
         summary_rows = payload.get("summary")
         if isinstance(summary_rows, list):
+            # Older reports omitted drops. Recover only that counter from saved k6 output.
+            missing = {r["service"]: r for r in summary_rows if "dropped_iterations_max" not in r}
+            if missing:
+                for service, _, metrics in run_metrics(results_dir):
+                    if service in missing and (count := dropped_iterations(metrics)) is not None:
+                        row = missing[service]
+                        row["dropped_iterations_max"] = max(row.get("dropped_iterations_max", 0), count)
             return summary_rows
 
     return aggregate_rows(service_run_rows(results_dir))
@@ -578,10 +592,12 @@ def build_mode_comparison(
                 "http_only_rank": http_only_rank.get(service, 0),
                 "kafka_mode_rank": kafka_rank.get(service, 0),
                 "http_only_req_s_avg": http_only_reqs,
+                "http_only_dropped_iterations_max": http_only_row.get("dropped_iterations_max"),
                 "http_only_reqs_per_stack_cpu_avg_core": http_only_cpu_efficiency,
                 "http_only_avg_ms": http_only_avg_ms,
                 "kafka_delivery_mode": kafka_meta.get("delivery_mode", "unknown"),
                 "kafka_req_s_avg": kafka_reqs,
+                "kafka_dropped_iterations_max": kafka_row.get("dropped_iterations_max"),
                 "kafka_reqs_per_stack_cpu_avg_core": kafka_cpu_efficiency,
                 "kafka_avg_ms": kafka_avg_ms,
                 "estimated_added_kafka_latency_ms": kafka_avg_ms - http_only_avg_ms,
@@ -671,6 +687,19 @@ def write_summary_markdown(
             f"- kafka budget: {meta.get('kafka_cpus', 'unknown')} CPU / {meta.get('kafka_memory', 'unknown')}",
         ]
     )
+
+    for row in sorted_rows:
+        dropped = row.get("dropped_iterations_max", 0)
+        if dropped > 0:
+            lines.append(f"- **Warning** k6 dropped iterations for `{row['service']}` (max per run = {dropped:.0f}).")
+
+    if mode_comparison:
+        mode = mode_comparison["matched_delivery_mode"]
+        prefix = "http_only" if mode == "http-only" else "kafka"
+        for row in mode_comparison["rows"]:
+            dropped = row.get(f"{prefix}_dropped_iterations_max")
+            if dropped:
+                lines.append(f"- **Warning** k6 dropped iterations for `{row['service']}` in the matched `{mode}` run (max per run = {dropped:.0f}).")
 
     current_mode = meta.get("delivery_mode", "unknown")
     if current_mode == "http-only":

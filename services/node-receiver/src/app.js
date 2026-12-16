@@ -56,6 +56,8 @@ async function buildServer({
     }
     if (request.raw.url.split('?')[0] !== '/bid-request') return;
     if (!validHeaders(request.raw.rawHeaders)) { reply.code(415).send({ status: 'unsupported media' }); return; }
+    // Fastify rejects spaces around '=' before the body parser runs. Only UTF-8 passed the raw header check.
+    if (request.headers['content-type'].includes(';')) request.headers['content-type'] = 'application/json; charset=utf-8';
     request.preparationRelease = pipeline.acquirePreparation();
     if (!request.preparationRelease) { reply.code(503).send({ status: 'receiver busy' }); return; }
   });

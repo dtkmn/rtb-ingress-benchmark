@@ -3,18 +3,20 @@ x-benchmark-kafka: &benchmark-kafka
   mem_limit: ${BENCHMARK_KAFKA_MEMORY:-1g}
 
 x-benchmark-receiver: &benchmark-receiver
+  profiles: [receivers]
   cpus: ${BENCHMARK_RECEIVER_CPUS:-2.0}
   mem_limit: ${BENCHMARK_RECEIVER_MEMORY:-768m}
   stop_grace_period: ${BENCHMARK_RECEIVER_STOP_GRACE_SECONDS:-40}s
 
 services:
 
+  # Plain Compose startup runs only Kafka. Select other services by name or profile.
   # Kafka in KRaft mode (no ZooKeeper needed!)
   kafka:
     <<: *benchmark-kafka
     image: confluentinc/cp-kafka:8.4.1
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       # KRaft mode configuration
       KAFKA_NODE_ID: 1
@@ -58,20 +60,20 @@ services:
     volumes:
       - ./scripts:/scripts
       - kafka_data:/var/lib/kafka/data
-    command: >
-      bash -c "
-      /etc/confluent/docker/run &
-      sleep 30 && /scripts/create-kafka-topics.sh;
-      wait
-      "
+    # Keep Kafka in the foreground so Docker's stop signal reaches the broker.
+    command:
+      - bash
+      - -c
+      - (sleep 30 && /scripts/create-kafka-topics.sh) & exec /etc/confluent/docker/run
 
 
   kafdrop:
+    profiles: [tools]
     image: obsidiandynamics/kafdrop:4.3.1
     depends_on:
       - kafka
     ports:
-      - "9000:9000"
+      - "127.0.0.1:9000:9000"
     environment:
       KAFKA_BROKERCONNECT: kafka:29092
 #      SCHEMAREGISTRY_CONNECT: http://schema-registry:8081
@@ -79,35 +81,52 @@ services:
 
   # --- NEW OBSERVABILITY STACK ---
   prometheus:
+    profiles: [monitoring]
     image: prom/prometheus:v3.16.0
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml
-    # Needed for host.docker.internal on Linux, harmless on Mac
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
 
   grafana:
-    image: grafana/grafana:13.3.2
+    profiles: [monitoring]
+    image: grafana/grafana:13.4.0
     environment:
-      - GF_AUTH_ANONYMOUS_ENABLED=true
-      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+      - GF_SECURITY_ADMIN_PASSWORD__FILE=/run/secrets/grafana_admin_password
+    secrets:
+      - source: grafana_admin_password
+        uid: "472" # Grafana image user
+        mode: 0400
+    # Check the bootstrap secret only when starting Grafana. Existing accounts
+    # keep the passwords stored in grafana_data.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if ! grep -q '[^[:space:]]' "$$GF_SECURITY_ADMIN_PASSWORD__FILE" ||
+           grep -iq '^[[:space:]]*admin[[:space:]]*$$' "$$GF_SECURITY_ADMIN_PASSWORD__FILE"; then
+          echo "Set GRAFANA_ADMIN_PASSWORD to a strong, non-default password." >&2
+          exit 1
+        fi
+        exec /run.sh "$$@"
+      - grafana
     volumes:
       - grafana_data:/var/lib/grafana
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - prometheus
   
   postgres:
+    profiles: [pipeline]
     image: "pgvector/pgvector:0.8.7-pg17-trixie" # Use a pgvector-enabled image
     environment:
       POSTGRES_DB: postgres
       POSTGRES_USER: user
       POSTGRES_PASSWORD: password
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgresData:/var/lib/postgresql/data
       - ./infra/db/init:/docker-entrypoint-initdb.d:ro
@@ -118,8 +137,6 @@ services:
       retries: 5
 
   # --- The Application (JVM Version) ---
-  # We comment this out by default so we can choose which one to run,
-  # or run both to compare side-by-side.
   quarkus-receiver:
     <<: *benchmark-receiver
     image: quarkus-receiver:benchmark-local
@@ -148,7 +165,7 @@ services:
       - QUARKUS_HTTP_IO_THREADS=${QUARKUS_HTTP_IO_THREADS:-2}
       - JAVA_TOOL_OPTIONS=-Xmx512m -Xms128m
     ports:
-      - "8070:8080"
+      - "127.0.0.1:8070:8080"
     depends_on:
       kafka:
         condition: service_healthy
@@ -186,7 +203,7 @@ services:
     # Native executables do not expand JAVA_OPTS; pass actual heap arguments.
     command: ["-Xmx${BENCHMARK_NATIVE_MAX_HEAP:-512m}", "-Xms${BENCHMARK_NATIVE_INITIAL_HEAP:-128m}"]
     ports:
-      - "8071:8080"
+      - "127.0.0.1:8071:8080"
     depends_on:
       kafka:
         condition: service_healthy
@@ -198,6 +215,7 @@ services:
       start_period: 10s
 
   quarkus-sinker:
+    profiles: [pipeline]
     image: quarkus-sinker:benchmark-local
     build:
       context: ./services/quarkus-sinker
@@ -212,9 +230,12 @@ services:
       - DB_NAME=postgres
       - SINKER_DLQ_ENABLED=${SINKER_DLQ_ENABLED:-false}
       - KAFKA_DLQ_TOPIC=${KAFKA_DLQ_TOPIC:-bids-dlq}
+      # This stack has Prometheus but no OTLP collector.
+      - QUARKUS_OTEL_SDK_DISABLED=${QUARKUS_OTEL_SDK_DISABLED:-true}
+      - QUARKUS_OTEL_EXPORTER_OTLP_ENDPOINT
       - JAVA_TOOL_OPTIONS=-Xmx512m -Xms128m
     ports:
-      - "8074:8080"
+      - "127.0.0.1:8074:8080"
     depends_on:
       kafka:
         condition: service_healthy
@@ -248,7 +269,7 @@ services:
       BENCHMARK_KAFKA_PRODUCER_POOL_SIZE: ${BENCHMARK_KAFKA_PRODUCER_POOL_SIZE:-1}
       GOMAXPROCS: ${GOMAXPROCS:-2}
     ports:
-      - "8072:8080"
+      - "127.0.0.1:8072:8080"
     depends_on:
       kafka:
         condition: service_healthy
@@ -284,7 +305,7 @@ services:
       BENCHMARK_KAFKA_PRODUCER_POOL_SIZE: ${BENCHMARK_KAFKA_PRODUCER_POOL_SIZE:-1}
       HTTP_SERVER_WORKERS: ${HTTP_SERVER_WORKERS:-1}
     ports:
-      - "8073:8080"
+      - "127.0.0.1:8073:8080"
     depends_on:
       kafka:
         condition: service_healthy
@@ -322,7 +343,7 @@ services:
       HTTP_SERVER_HOST: 0.0.0.0
       HTTP_SERVER_WORKERS: ${HTTP_SERVER_WORKERS:-1}
     ports:
-      - "8075:8080"
+      - "127.0.0.1:8075:8080"
     depends_on:
       kafka:
         condition: service_healthy
@@ -359,7 +380,7 @@ services:
       HTTP_SERVER_WORKERS: ${HTTP_SERVER_WORKERS:-2}
       JAVA_TOOL_OPTIONS: -Xmx512m -Xms128m -Dreactor.netty.ioWorkerCount=${HTTP_SERVER_WORKERS:-2}
     ports:
-      - "8076:8080"
+      - "127.0.0.1:8076:8080"
     depends_on:
       kafka:
         condition: service_healthy
@@ -390,7 +411,7 @@ services:
       BENCHMARK_KAFKA_PRODUCER_POOL_SIZE: ${BENCHMARK_KAFKA_PRODUCER_POOL_SIZE:-1}
       JAVA_TOOL_OPTIONS: -Xmx512m -Xms128m
     ports:
-      - "8078:8080"
+      - "127.0.0.1:8078:8080"
     depends_on:
       kafka:
         condition: service_healthy
@@ -422,7 +443,7 @@ services:
       BENCHMARK_KAFKA_PRODUCER_POOL_SIZE: ${BENCHMARK_KAFKA_PRODUCER_POOL_SIZE:-1}
       HTTP_SERVER_WORKERS: ${HTTP_SERVER_WORKERS:-2}
     ports:
-      - "8077:8080"
+      - "127.0.0.1:8077:8080"
     depends_on:
       kafka:
         condition: service_healthy
@@ -432,6 +453,10 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+
+secrets:
+  grafana_admin_password:
+    environment: GRAFANA_ADMIN_PASSWORD
 
 volumes:
   grafana_data:

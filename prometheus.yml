@@ -5,18 +5,18 @@ scrape_configs:
   - job_name: 'adtech-app'
     metrics_path: '/q/metrics'
     static_configs:
-      # We use 'host.docker.internal' to let Prometheus (in container)
-      # talk to apps running on mapped ports on the host (your Mac).
-      # Alternatively, we could use their docker-compose service names
-      # if we uncommented them in the compose file.
-      - targets: ['host.docker.internal:8070', 'host.docker.internal:8071']
+      - targets: ['quarkus-receiver:8080', 'quarkus-receiver-native:8080']
         labels:
           app: 'adtech-service'
+
+  - job_name: 'quarkus-sinker'
+    metrics_path: '/q/metrics'
+    static_configs:
+      - targets: ['quarkus-sinker:8080']
 
   - job_name: 'go-native'
     metrics_path: '/metrics' # Go's metrics path
     static_configs:
-      # 'adtech-go:8080' is the Docker service name and internal port
-      - targets: ['host.docker.internal:8072']
+      - targets: ['go-receiver:8080']
         labels:
           impl: 'go' # Label for Grafana filtering
