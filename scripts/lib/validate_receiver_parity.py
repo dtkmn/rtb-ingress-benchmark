@@ -12,7 +12,11 @@ import json
 from pathlib import Path
 import subprocess
 import time
-from urllib.parse import urlsplit
+
+if __package__:
+    from . import benchmark_inputs as inputs
+else:
+    import benchmark_inputs as inputs
 
 ROOT = Path(__file__).resolve().parents[2]
 COUNT_KEYS = ('admission_candidates', 'admitted', 'admission_rejected', 'admission_undecided',
@@ -20,10 +24,8 @@ COUNT_KEYS = ('admission_candidates', 'admitted', 'admission_rejected', 'admissi
 
 
 def exchange(base_url, method, path, headers=(), body=None, chunked=False):
-    target = urlsplit(base_url)
-    if target.scheme != 'http' or target.path not in ('', '/'):
-        raise ValueError('Use an HTTP receiver origin without a path')
-    client = http.client.HTTPConnection(target.hostname, target.port or 80, timeout=35)
+    host, port = inputs.receiver_address(base_url)
+    client = http.client.HTTPConnection(host, port, timeout=35)
     try:
         client.putrequest(method, path, skip_accept_encoding=True)
         for header in headers:
@@ -114,6 +116,13 @@ def validate(args):
               'cases': [], 'errors': [], 'passed': False}
     expected_records = []
     try:
+        if args.mode != 'http-only':
+            if not args.topic:
+                raise ValueError('Kafka mode requires a fresh --topic and matching receiver configuration')
+            topic = inputs.kafka_topic(args.topic)
+            bootstrap = inputs.kafka_bootstrap(args.bootstrap)
+            fresh_file = inputs.report_file(args.output.with_name(args.output.stem + '-initial-broker-offsets.json'))
+            broker_file = inputs.report_file(args.output.with_name(args.output.stem + '-broker-records.json'))
         initial = state(args.base_url)
         report['initial_state'] = initial
         if initial.get('scope') == 'worker_process':
@@ -121,11 +130,8 @@ def validate(args):
             if workers != 1:
                 raise ValueError('This bounded checker requires one Node/Python process worker; aggregate worker validation belongs to the full gate')
         if args.mode != 'http-only':
-            if not args.topic:
-                raise ValueError('Kafka mode requires a fresh --topic and matching receiver configuration')
-            fresh_file = args.output.with_name(args.output.stem + '-initial-broker-offsets.json')
-            fresh = subprocess.run(['node', str(ROOT / 'scripts/lib/read-kafka-records.mjs'), '--bootstrap', args.bootstrap,
-                                    '--topic', args.topic, '--count', '0', '--output', str(fresh_file)],
+            fresh = subprocess.run(['node', str(ROOT / 'scripts/lib/read-kafka-records.mjs'), '--bootstrap', bootstrap,
+                                    '--topic', topic, '--count', '0', '--output', str(fresh_file)],
                                    capture_output=True, text=True, timeout=15)
             if fresh.returncode:
                 raise AssertionError('Fresh empty topic not established: ' + fresh.stderr[-1200:])
@@ -192,11 +198,8 @@ def validate(args):
             raise AssertionError('Temporary or owned credits remain live')
 
         if args.mode != 'http-only':
-            if not args.topic:
-                raise ValueError('Kafka mode requires a fresh --topic and matching receiver configuration')
-            broker_file = args.output.with_name(args.output.stem + '-broker-records.json')
-            result = subprocess.run(['node', str(ROOT / 'scripts/lib/read-kafka-records.mjs'), '--bootstrap', args.bootstrap,
-                                     '--topic', args.topic, '--count', str(count), '--output', str(broker_file)],
+            result = subprocess.run(['node', str(ROOT / 'scripts/lib/read-kafka-records.mjs'), '--bootstrap', bootstrap,
+                                     '--topic', topic, '--count', str(count), '--output', str(broker_file)],
                                     capture_output=True, text=True, timeout=45)
             if result.returncode:
                 raise AssertionError('Broker reader failed: ' + result.stderr[-1500:])
@@ -237,5 +240,4 @@ if __name__ == '__main__':
     parser.add_argument('--mode', choices=['http-only', 'confirm', 'enqueue'], required=True)
     parser.add_argument('--topic')
     parser.add_argument('--bootstrap', default='localhost:9392')
-    parser.add_argument('--output', required=True, type=Path)
-    raise SystemExit(validate(parser.parse_args()))
+    raise SystemExit(validate(inputs.report_args(parser)))

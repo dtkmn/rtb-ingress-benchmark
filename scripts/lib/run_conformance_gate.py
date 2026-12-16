@@ -23,6 +23,7 @@ import time
 import threading
 import uuid
 
+from . import benchmark_inputs as inputs
 from . import conformance_auth as auth
 from . import validate_receiver_drain as drain
 from . import validate_receiver_faults as faults
@@ -34,7 +35,7 @@ SERVICES = ('quarkus-receiver', 'quarkus-receiver-native', 'go-receiver', 'rust-
             'python-receiver', 'spring-receiver', 'spring-virtual-receiver', 'node-receiver')
 MODES = ('http-only', 'confirm', 'enqueue')
 SOURCE_LABEL = 'io.rtb.conformance.source-sha256'
-GATE_FILES = ('scripts/lib/run_conformance_gate.py', 'scripts/lib/validate_receiver_faults.py',
+GATE_FILES = ('scripts/lib/run_conformance_gate.py', 'scripts/lib/benchmark_inputs.py', 'scripts/lib/validate_receiver_faults.py',
               'scripts/run-benchmark-matrix.sh',
               'scripts/lib/validate_receiver_parity.py', 'scripts/lib/validate_receiver_runtime.py',
               'scripts/lib/capture_receiver_runtime.py', 'scripts/lib/validate_receiver_drain.py',
@@ -91,7 +92,10 @@ def json_command(args):
 
 def receiver_config(services):
     # Plain Compose startup intentionally leaves every receiver offline.
-    return json_command(['docker', 'compose', 'config', '--format', 'json', 'kafka', *services])
+    selected = [name for name in SERVICES if name in services]
+    if not selected or len(selected) != len(services):
+        raise ValueError('Expected distinct, known benchmark receivers')
+    return json_command(['docker', 'compose', 'config', '--format', 'json', 'kafka', *selected])
 
 
 def receiver_envelope(config, services):
@@ -111,9 +115,8 @@ def unused_port():
 
 def request(base_url, path, token=None):
     import http.client
-    from urllib.parse import urlsplit
-    url = urlsplit(base_url)
-    client = http.client.HTTPConnection(url.hostname, url.port, timeout=3)
+    host, port = inputs.receiver_address(base_url)
+    client = http.client.HTTPConnection(host, port, timeout=3)
     try:
         client.request('GET', path, headers={} if token is None else {'X-Conformance-Token': token})
         response = client.getresponse()
@@ -316,8 +319,10 @@ class Gate:
     def __init__(self, args):
         self.args = args
         self.save_lock = threading.Lock()
-        self.out = args.output.resolve()
+        self.out = args.output
         self.out.mkdir(parents=True, exist_ok=True)
+        if any(self.out.iterdir()):
+            raise ValueError('Use an empty conformance output directory for a fresh run')
         self.project = 'rtb-f5-' + uuid.uuid4().hex[:12]
         self.broker_port = unused_port()
         self.token = secrets.token_hex(24)
@@ -656,10 +661,15 @@ def main():
     parser.add_argument('--build', action='store_true')
     parser.add_argument('--parallelism', type=int, choices=(1, 2, 3, 4), default=2,
                         help='Disjoint conformance lanes in one owned project; never timed load')
-    parser.add_argument('--output', type=Path, default=ROOT / 'results' / ('conformance-' + datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')))
+    parser.add_argument('--output', type=inputs.evidence_path, help='Empty gate directory under results/ or OUT_DIR')
     parser.add_argument('--verify-report', type=Path)
     parser.add_argument('--check-inputs', action='store_true', help='Check local prerequisites without starting containers')
     args = parser.parse_args()
+    if args.output is None:
+        run_name = datetime.datetime.now(datetime.timezone.utc).strftime('conformance-%Y%m%dT%H%M%SZ')
+        args.output = inputs.evidence_path(Path(os.environ.get('OUT_DIR') or inputs.RESULTS) / run_name)
+    if not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}', args.image_tag):
+        parser.error('Invalid local image tag')
     if len(set(args.services)) != len(args.services):
         parser.error('Services cannot be duplicated')
     for name in (*GATE_FILES, 'scripts/create-kafka-topics.sh', 'docker-compose.yml',

@@ -10,11 +10,14 @@ import hashlib
 import http.client
 import json
 import os
-from pathlib import Path
 import queue
 import threading
 import time
-from urllib.parse import urlsplit
+
+if __package__:
+    from . import benchmark_inputs as inputs
+else:
+    import benchmark_inputs as inputs
 
 COUNTS = ('admission_candidates', 'admitted', 'admission_rejected', 'admission_undecided',
           'client_succeeded', 'client_failed', 'abandoned_unknown', 'outstanding',
@@ -119,13 +122,11 @@ def validate_evidence(evidence, enabled=None):
 
 def _exchange(base_url, method, path, headers, body, timeout):
     """Bound response size and overall wait even if the receiver trickles bytes."""
-    target = urlsplit(base_url)
-    if target.scheme != 'http' or not target.hostname or target.path not in ('', '/') or target.query or target.fragment:
-        raise ValueError('Use an HTTP receiver origin without a path/query/fragment')
+    host, port = inputs.receiver_address(base_url)
     completed = queue.Queue(maxsize=1)
 
     def send():
-        client = http.client.HTTPConnection(target.hostname, target.port or 80, timeout=min(3, timeout))
+        client = http.client.HTTPConnection(host, port, timeout=min(3, timeout))
         try:
             client.putrequest(method, path, skip_accept_encoding=True)
             # Repeated putheader calls retain separate duplicate wire headers.
@@ -210,8 +211,7 @@ if __name__ == '__main__':
     parser.add_argument('--base-url', required=True)
     parser.add_argument('--enabled', choices=('0', '1'), required=True)
     parser.add_argument('--timeout', type=float, default=15)
-    parser.add_argument('--output', type=Path, required=True)
-    args = parser.parse_args()
+    args = inputs.report_args(parser)
     result = probe(args.base_url, args.enabled == '1', os.environ.get('BENCHMARK_CONFORMANCE_TOKEN', ''), args.timeout)
     args.output.write_text(json.dumps(result, indent=2) + '\n')
     raise SystemExit(0 if result['passed'] else 1)

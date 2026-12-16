@@ -9,9 +9,13 @@ it never certifies Kafka SDK construction, settings, readback or delivery.
 import argparse
 from decimal import Decimal
 import json
-from pathlib import Path
 import re
 import shlex
+
+if __package__:
+    from . import benchmark_inputs as inputs
+else:
+    import benchmark_inputs as inputs
 
 
 OPTIONAL_WORK = ('access_log', 'tracing', 'trace_export', 'body_size_metrics',
@@ -309,15 +313,14 @@ def validate(service, snapshots, inspect, cpus, memory, fairness_profile, cpuset
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--service', required=True)
-    parser.add_argument('--runtime', required=True, type=Path)
-    parser.add_argument('--inspect', required=True, type=Path)
+    parser.add_argument('--runtime', required=True, type=inputs.report_file)
+    parser.add_argument('--inspect', required=True, type=inputs.report_file)
     parser.add_argument('--cpus', required=True)
     parser.add_argument('--memory', required=True)
     parser.add_argument('--cpuset', help='Declared receiver CPU pinning request, when configured')
     parser.add_argument('--conformance', action='store_true', help='Validate the explicitly enabled zero-SDK fault runtime, never healthy Kafka SDK proof')
     parser.add_argument('--fairness-profile', choices=['strict-1', 'fixed-envelope', 'idiomatic'], required=True)
-    parser.add_argument('--output', required=True, type=Path)
-    args = parser.parse_args()
+    args = inputs.report_args(parser)
     snapshots = json.loads(args.runtime.read_text())
     if isinstance(snapshots, dict):
         snapshots = [snapshots]

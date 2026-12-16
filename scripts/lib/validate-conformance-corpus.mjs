@@ -43,6 +43,12 @@ function ensure(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+function hasExactKeys(value, expected) {
+  if (!value) return false;
+  const keys = Object.keys(value);
+  return keys.length === expected.length && keys.every((key) => expected.includes(key));
+}
+
 function wellFormed(value) {
   if (typeof value === 'string') return value.isWellFormed();
   if (Array.isArray(value)) return value.every(wellFormed);
@@ -69,10 +75,9 @@ function inspectRawJSON(text) {
     const fraction = match[3] ?? '';
     const digits = (match[2] + fraction).replace(/^0+/, '');
     if (!digits) return true;
-    if (match[1]) return false;
-    const significant = digits.replace(/0+$/, '');
-    const trailing = digits.length - significant.length;
-    return significant === '1' && Number(match[4] ?? 0) - fraction.length + trailing === 0;
+    if (match[1] || !/^10*$/.test(digits)) return false;
+    const trailing = digits.length - 1;
+    return Number(match[4] ?? 0) - fraction.length + trailing === 0;
   };
   const value = (path) => {
     whitespace();
@@ -177,7 +182,7 @@ export function validateCorpus(corpus) {
         ensure(Array.isArray(fixture.scenario.events) && fixture.scenario.events.length > 0, 'Fault fixture needs event ordering');
       }
       if (faultName === 'confirm_ack_zero') ensure(String(fixture.scenario.config?.acks) === '0', 'ack-zero fixture config required');
-      ensure(fixture.expectations && isDeepStrictEqual(Object.keys(fixture.expectations).sort(), [...modes].sort()), 'Expect all three modes');
+      ensure(hasExactKeys(fixture.expectations, modes), 'Expect all three modes');
       for (const mode of modes) {
         const expectation = fixture.expectations[mode];
         let status = parsed.status;
@@ -191,7 +196,7 @@ export function validateCorpus(corpus) {
         else ensure(expectation.outcome !== 'unsupported', 'HTTP outcome cannot be unsupported');
         if (fault) ensure(Array.isArray(expectation.assertions) && expectation.assertions.length > 0 && expectation.assertions.every((item) => typeof item === 'string' && item.length > 0), `${mode} fault assertions required`);
         if (ownsRecord) {
-          ensure(expectation.record && isDeepStrictEqual(Object.keys(expectation.record).sort(), ['key', 'topic', 'value']), `${mode} record shape required`);
+          ensure(hasExactKeys(expectation.record, ['key', 'topic', 'value']), `${mode} record shape required`);
           ensure(expectation.record.topic === 'configured-topic' && expectation.record.key === parsed.key, `${mode} record routing differs`);
           ensure(isDeepStrictEqual(expectation.record.value, parsed.value), `${mode} canonical value differs`);
         } else ensure(expectation.record == null, `${mode} must not own a record`);

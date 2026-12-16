@@ -1,30 +1,40 @@
 #!/usr/bin/env python3
 """Collect bounded F4 runtime metadata from every routed process worker."""
 import argparse
+import http.client
 import json
-from pathlib import Path
 import queue
 import threading
 import time
-from urllib.request import urlopen
+
+if __package__:
+    from . import benchmark_inputs as inputs
+else:
+    import benchmark_inputs as inputs
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 
 
 def fetch(base_url, timeout):
     """A daemon reader cannot hold the evidence collector past its deadline."""
+    host, port = inputs.receiver_address(base_url)
     completed = queue.Queue(maxsize=1)
 
     def read():
+        client = http.client.HTTPConnection(host, port, timeout=min(5, timeout))
         try:
-            with urlopen(base_url.rstrip('/') + '/benchmark/runtime', timeout=min(5, timeout)) as response:
+            client.request('GET', '/benchmark/runtime')
+            with client.getresponse() as response:
+                if response.status != 200:
+                    raise ValueError(f'Unexpected runtime metadata status {response.status}')
                 body = response.read(MAX_RESPONSE_BYTES + 1)
-                if len(body) > MAX_RESPONSE_BYTES:
-                    raise ValueError('Runtime metadata exceeds the 1 MiB evidence bound')
-                result = json.loads(body)
-            completed.put((result, None))
+            if len(body) > MAX_RESPONSE_BYTES:
+                raise ValueError('Runtime metadata exceeds the 1 MiB evidence bound')
+            completed.put((json.loads(body), None))
         except Exception as failure:
             completed.put((None, failure))
+        finally:
+            client.close()
 
     threading.Thread(target=read, daemon=True).start()
     try:
@@ -68,6 +78,5 @@ if __name__ == '__main__':
     parser.add_argument('--base-url', required=True)
     parser.add_argument('--workers', type=int, default=1)
     parser.add_argument('--timeout', type=float, default=30)
-    parser.add_argument('--output', type=Path, required=True)
-    args = parser.parse_args()
+    args = inputs.report_args(parser)
     capture(args.base_url, args.workers, args.output, args.timeout)

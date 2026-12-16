@@ -8,9 +8,13 @@ terminal accounting and teardown, not the full receiver conformance contract.
 """
 import argparse
 import json
-from pathlib import Path
 import re
 import sys
+
+if __package__:
+    from . import benchmark_inputs as inputs
+else:
+    import benchmark_inputs as inputs
 
 
 COUNTERS = (
@@ -211,9 +215,9 @@ def validate_lines(lines, expected_workers=1):
 
 def validate_log(path, expected_workers=1):
     try:
-        with Path(path).open(encoding="utf-8") as stream:
+        with inputs.evidence_file(path).open(encoding="utf-8") as stream:
             report = validate_lines(stream, expected_workers)
-    except (OSError, UnicodeError) as error:
+    except (OSError, ValueError) as error:
         report = validate_lines([], expected_workers)
         report["errors"].append(f"cannot read lifecycle log: {error}")
     report["log_path"] = str(path)
@@ -222,11 +226,10 @@ def validate_log(path, expected_workers=1):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("log_path", type=Path)
+    parser.add_argument("log_path", type=inputs.evidence_file)
     parser.add_argument("--expected-workers", type=int, default=1,
                         help="actual process workers (Node/Python); default 1 for a single-process receiver")
-    parser.add_argument("--output", type=Path, help="write the same JSON report on pass or fail")
-    args = parser.parse_args(argv)
+    args = inputs.report_args(parser, argv, required=False)
     report = validate_log(args.log_path, args.expected_workers)
     payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
     if args.output:

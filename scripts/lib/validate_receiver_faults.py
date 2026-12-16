@@ -15,8 +15,8 @@ import queue
 import re
 import threading
 import time
-from urllib.parse import urlsplit
 
+from . import benchmark_inputs as inputs
 from . import validate_receiver_parity as parity
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -102,10 +102,10 @@ def teardown_confirmed(state):
 
 class Control:
     def __init__(self, base_url, token):
-        target = urlsplit(base_url)
-        if target.scheme != 'http' or target.path not in ('', '/') or not token:
+        if not token:
             raise ValueError('Require HTTP receiver origin and conformance token')
-        self.host, self.port, self.token = target.hostname, target.port or 80, token
+        self.host, self.port = inputs.receiver_address(base_url)
+        self.token = token
 
     def request(self, command=None, token=None):
         client = http.client.HTTPConnection(self.host, self.port, timeout=45)
@@ -560,8 +560,7 @@ if __name__ == '__main__':
     parser.add_argument('--service', required=True)
     parser.add_argument('--image-id', required=True)
     parser.add_argument('--mode', choices=['http-only', 'confirm', 'enqueue'], required=True)
-    parser.add_argument('--topic', required=True)
-    parser.add_argument('--ack-zero-report', type=Path)
+    parser.add_argument('--topic', type=inputs.kafka_topic, required=True)
+    parser.add_argument('--ack-zero-report', type=inputs.report_file)
     parser.add_argument('--cases', nargs='+')
-    parser.add_argument('--output', type=Path, required=True)
-    raise SystemExit(validate(parser.parse_args()))
+    raise SystemExit(validate(inputs.report_args(parser)))
