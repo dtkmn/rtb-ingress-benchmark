@@ -77,4 +77,6 @@ python3 -m scripts.lib.run_conformance_gate --build --services go-receiver
 
 Omit `--services` to check all eight images. The matrix runs the gate for its selected receivers before warmup. Keep fault adapters disabled for timed runs.
 
+Run the helpers on the Docker host. They connect to loopback addresses with explicit ports. They write reports under `results/` by default. To store a run elsewhere, set `OUT_DIR` to a dedicated directory before starting the matrix. For a standalone gate, choose an empty subdirectory with `--output`.
+
 To reuse a report, select the same set of receivers and set `BENCHMARK_CONFORMANCE_REPORT` to its `summary.json` path. Validation mode checks that the file exists. The matrix verifies the report before warmup. Changes to the tools, images, receiver sources, contract, fixtures or resource settings can invalidate the report. Run a fresh check if verification fails.
