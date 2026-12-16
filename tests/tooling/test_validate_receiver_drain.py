@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -169,19 +170,53 @@ class ReceiverDrainTests(unittest.TestCase):
         self.assert_failure(check(node(snapshot(pid="9"))), "PID must be")
         self.assert_failure(check(node(snapshot(pid=9), outer_pid=10)), "PID differs")
 
+    def test_cli_accepts_caller_selected_relative_run_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            run = Path(temp) / "run"
+            work = Path(temp) / "work"
+            run.mkdir()
+            work.mkdir()
+            (run / "receiver.log").write_text(java())
+            result = subprocess.run([sys.executable, validator.__file__, "../run/receiver.log",
+                                     "--output", "../run/drain.json"], cwd=work, capture_output=True,
+                                    text=True, env=dict(os.environ, OUT_DIR="../run"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(json.loads((run / "drain.json").read_text())["passed"])
+
+    def test_cli_rejects_files_outside_the_run_before_reading_or_writing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "run"
+            root.mkdir()
+            log = root / "receiver.log"
+            log.write_text(java())
+            outside = Path(temp) / "other.json"
+            outside.write_text("preserve")
+            (root / "alias.json").symlink_to(outside)
+            (root / "nested").symlink_to(temp, target_is_directory=True)
+            env = dict(os.environ, OUT_DIR=str(root))
+            for path in (outside, root / ".." / outside.name, root / "alias.json", root / "nested" / outside.name):
+                for source, target in ((log, path), (path, root / "drain.json")):
+                    with self.subTest(source=source, target=target):
+                        run = subprocess.run([sys.executable, validator.__file__, str(source), "--output", str(target)],
+                                             capture_output=True, text=True, env=env)
+                        self.assertEqual(run.returncode, 2, run.stderr)
+                        self.assertFalse((root / "drain.json").exists())
+                        self.assertEqual(outside.read_text(), "preserve")
+
     def test_cli_exports_json_on_pass_fail_and_missing_log(self):
         with tempfile.TemporaryDirectory() as temp:
             log = Path(temp) / "receiver.log"
             output = Path(temp) / "drain.json"
+            env = dict(os.environ, OUT_DIR=temp)
             for line, expected_exit in ((java(), 0), ("BENCHMARK_DRAIN {", 1)):
                 with self.subTest(expected_exit=expected_exit):
                     log.write_text(line + "\n")
-                    run = subprocess.run([sys.executable, validator.__file__, str(log), "--expected-workers", "1", "--output", str(output)], capture_output=True, text=True)
+                    run = subprocess.run([sys.executable, validator.__file__, str(log), "--expected-workers", "1", "--output", str(output)], capture_output=True, text=True, env=env)
                     self.assertEqual(run.returncode, expected_exit, run.stderr)
                     report = json.loads(output.read_text())
                     self.assertEqual(report, json.loads(run.stdout))
                     self.assertEqual(report["passed"], expected_exit == 0)
-            run = subprocess.run([sys.executable, validator.__file__, str(Path(temp) / "missing"), "--output", str(output)], capture_output=True, text=True)
+            run = subprocess.run([sys.executable, validator.__file__, str(Path(temp) / "missing"), "--output", str(output)], capture_output=True, text=True, env=env)
             self.assertEqual(run.returncode, 1)
             self.assert_failure(json.loads(output.read_text()), "cannot read lifecycle log")
 

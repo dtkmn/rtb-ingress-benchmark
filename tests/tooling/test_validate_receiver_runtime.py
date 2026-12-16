@@ -1,6 +1,7 @@
 """F4 fail-closed evidence guards; these tests do not launch receivers."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -192,10 +193,11 @@ class RuntimeEvidenceTests(unittest.TestCase):
             command = [sys.executable, str(Path(validator.__file__)), '--service', 'go-receiver',
                        '--runtime', str(runtime), '--inspect', str(inspect), '--cpus', '2', '--memory', '768m',
                        '--fairness-profile', 'fixed-envelope', '--output', str(output)]
-            normal = subprocess.run(command, capture_output=True, text=True)
+            env = dict(os.environ, OUT_DIR=str(directory))
+            normal = subprocess.run(command, capture_output=True, text=True, env=env)
             self.assertEqual(normal.returncode, 1)
             self.assertFalse(json.loads(output.read_text())['conformance'])
-            fault = subprocess.run(command + ['--conformance'], capture_output=True, text=True)
+            fault = subprocess.run(command + ['--conformance'], capture_output=True, text=True, env=env)
             self.assertEqual(fault.returncode, 0, fault.stderr)
             self.assertTrue(json.loads(output.read_text())['conformance'])
 

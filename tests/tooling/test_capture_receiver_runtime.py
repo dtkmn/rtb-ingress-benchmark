@@ -33,6 +33,11 @@ class RuntimeFixture:
                 index = fixture.requests
                 fixture.requests += 1
                 kind, value = fixture.responses[min(index, len(fixture.responses) - 1)]
+                if kind == 'redirect':
+                    self.send_response(302)
+                    self.send_header('Location', '/benchmark/runtime')
+                    self.end_headers()
+                    return
                 if kind == 'slow_headers':
                     fixture.stop.wait(2)
                 body = value if isinstance(value, bytes) else json.dumps(value).encode()
@@ -117,6 +122,13 @@ class RuntimeCaptureTests(unittest.TestCase):
     def test_slow_response_cannot_hold_collector_past_overall_deadline(self):
         with RuntimeFixture([('slow_headers', snapshot(11))]) as fixture:
             self.deadline_failure(fixture)
+        self.assertEqual(self.saved(), [])
+
+    def test_runtime_redirect_is_never_followed(self):
+        with RuntimeFixture([('redirect', None), ('json', snapshot(11))]) as fixture:
+            with self.assertRaisesRegex(RuntimeError, '302'):
+                collector.capture(fixture.base_url, 1, self.output, timeout=2)
+            self.assertEqual(fixture.requests, 1)
         self.assertEqual(self.saved(), [])
 
     def test_trickling_response_cannot_extend_deadline_and_partial_evidence_remains(self):

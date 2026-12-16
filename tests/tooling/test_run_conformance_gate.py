@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import test_validate_receiver_runtime as runtime_fixture
 from scripts.lib import conformance_auth as auth
@@ -195,6 +196,15 @@ def complete():
 
 
 class GateGuards(unittest.TestCase):
+    def test_compose_accepts_only_distinct_receiver_names(self):
+        with patch.object(gate, 'json_command') as command:
+            for services in ([], ['--help'], ['go-receiver', 'go-receiver'], ['go-receiver', 'kafka']):
+                with self.subTest(services=services), self.assertRaises(ValueError):
+                    gate.receiver_config(services)
+            command.assert_not_called()
+            gate.receiver_config(['go-receiver'])
+            command.assert_called_once_with(['docker', 'compose', 'config', '--format', 'json', 'kafka', 'go-receiver'])
+
     def test_complete_retained_observations_replay_without_validator_mocks(self):
         values = complete()
         self.assertEqual(gate.verify_summary(*values), [])

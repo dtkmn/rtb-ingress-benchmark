@@ -4,6 +4,7 @@ import copy
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -95,12 +96,13 @@ class ProofFixture:
         }))
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    def run(self):
+    def run(self, bootstrap="localhost:9392"):
         with tempfile.TemporaryDirectory() as directory:
             args = SimpleNamespace(mode=self.mode, service=self.service, base_url="http://mock-receiver",
-                                   topic=self.topic, bootstrap="mock-kafka",
+                                   topic=self.topic, bootstrap=bootstrap,
                                    output=Path(directory) / "parity.json")
-            with patch.object(validator, "exchange", self.exchange), \
+            with patch.dict(os.environ, OUT_DIR=directory), \
+                    patch.object(validator, "exchange", self.exchange), \
                     patch.object(validator.subprocess, "run", self.reader), \
                     redirect_stdout(io.StringIO()):
                 code = validator.validate(args)
@@ -108,6 +110,26 @@ class ProofFixture:
 
 
 class ReceiverParityTests(unittest.TestCase):
+    def test_receiver_origin_cannot_select_an_external_host_or_redirect_credentials(self):
+        with patch.object(validator.http.client, "HTTPConnection") as connection:
+            for origin in ("http://example.org:8070", "http://localhost:8070@other:80",
+                           "http://127.0.0.1:8070/other", "http://localhost:65536", "https://localhost:8070"):
+                with self.subTest(origin=origin), self.assertRaises(ValueError):
+                    validator.exchange(origin, "GET", "/benchmark/state")
+            connection.assert_not_called()
+
+    def test_invalid_kafka_destinations_block_probes_and_reader(self):
+        for topic, bootstrap in (("--help", "localhost:9392"), ("two topics", "localhost:9392"),
+                                 ("bids", "localhost:9092,other:9092"), ("bids", "other:9092")):
+            with self.subTest(topic=topic, bootstrap=bootstrap):
+                proof = ProofFixture()
+                proof.topic = topic
+                code, report = proof.run(bootstrap)
+                self.assertEqual(code, 1)
+                self.assertNotIn("initial_state", report)
+                self.assertEqual(proof.post_count, 0)
+                self.assertEqual(proof.reader_counts, [])
+
     def assert_rejected(self, proof, error_fragment):
         code, report = proof.run()
         self.assertEqual(code, 1, report)
