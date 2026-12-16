@@ -82,6 +82,78 @@ class MatrixEvidenceTests(unittest.TestCase):
                 self.assertEqual(rows[1]["http_reqs_per_stack_cpu_avg_core"], 1000)
                 self.assertEqual(rows[1]["http_reqs_per_stack_mem_avg_gib"], expected)
 
+    def test_settled_window_charges_cpu_through_completion_and_excludes_warmup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = self.matrix(Path(temp) / "current", "enqueue")
+            def save(name, data):
+                (directory / (name + ".json")).write_text(json.dumps(data))
+
+            (directory / "run-meta.txt").write_text(
+                "cpu_method=counter-through-settlement\ndelivery_mode=enqueue\nbenchmark_preset=strict-1\n"
+                "services=go node\nrepeats=2\nwarmup_duration=1s\n")
+            for service in ("go", "node"):
+                save(service + "-runtime", [{"runtime": {"pid": 1}}])
+                save(service + "-warmup", {"metrics": {"accepted_responses": {"count": 10}}})
+                save(service + "-drain", {"passed": True, "aggregate_complete": True,
+                                          "aggregate": {"client_succeeded": 60010}})
+                for run in range(3):
+                    prefix = f"{service}-run-{run:02d}"
+                    total = 10 + 30000 * run
+                    state = dict(admission_candidates=total, admitted=total, client_succeeded=total,
+                                 outstanding=0, outstanding_bytes=0, admission_undecided=0, preparation_count=0,
+                                 admission_rejected=0, client_failed=0, abandoned_unknown=0, preparation_rejected=0)
+                    save(prefix + "-settled", [state])
+                    if not run:
+                        continue
+                    save(prefix + "-summary", {"metrics": {"accepted_responses": {"count": 30000},
+                                                            "http_reqs": {"count": 30000, "rate": 1000}}})
+                    for component, target, seconds in (("receiver", service, 8), ("kafka", "kafka", 4)):
+                        save(target + "-container-inspect", [{"Id": target}])
+                        for edge, t, cpu in (("start", 0, 1), ("end", 32, 1 + seconds)):
+                            save(f"{prefix}-{component}-{edge}", {
+                                "id": target, "read": f"2026-01-01T00:00:{t:02d}.123456789Z",
+                                "cpu_stats": {"cpu_usage": {"total_usage": cpu * 10**9}}})
+            rows = self.collate(directory)["runs"]
+            for row in rows:
+                self.assertEqual(row["admitted"], 30000)
+                self.assertEqual(row["client_succeeded"], 30000)
+                self.assertEqual(row["receiver_cpu_avg_pct"], 25)
+                self.assertEqual(row["http_reqs_per_stack_cpu_avg_core"], 30000 / 12)
+            save("node-run-02-settled", [state | {"outstanding": 1}])
+            with self.assertRaisesRegex(ValueError, "unsettled"):
+                collator.service_run_rows(directory)
+            save("node-run-02-settled", [state | {"client_succeeded": 60009}])
+            with self.assertRaisesRegex(ValueError, "unsettled"):
+                collator.service_run_rows(directory)
+            save("node-run-02-settled", [state])
+            meta = collator.load_meta(directory / "run-meta.txt")
+            with self.assertRaisesRegex(ValueError, "warm-up"):
+                collator.service_run_rows(directory, meta | {"delivery_mode": "http-only"})
+            save("go-run-01-summary", {"metrics": {"filtered_responses": {"count": 30000},
+                                                    "http_reqs": {"count": 30000, "rate": 1000}}})
+            with self.assertRaisesRegex(ValueError, "filtered requests"):
+                collator.service_run_rows(directory)
+            save("go-run-01-summary", {"metrics": {"accepted_responses": {"count": 30000},
+                                                    "http_reqs": {"count": 30000, "rate": 500}}})
+            with self.assertRaisesRegex(ValueError, "CPU counters do not cover"):
+                collator.service_run_rows(directory)
+            save("go-warmup", {"metrics": {"accepted_responses": {"count": 11}}})
+            with self.assertRaisesRegex(ValueError, "warm-up"):
+                collator.service_run_rows(directory)
+
+    def test_counter_reset_stale_time_or_wrong_identity_cannot_supply_efficiency(self):
+        with tempfile.TemporaryDirectory() as temp:
+            prefix = Path(temp) / "run"
+            def sample(edge, name, time, cpu):
+                Path(f"{prefix}-{edge}.json").write_text(json.dumps({
+                    "id": name, "read": f"2026-01-01T00:00:0{time}Z",
+                    "cpu_stats": {"cpu_usage": {"total_usage": cpu}}}))
+            sample("start", "one", 1, 10)
+            for args in (("two", 2, 20), ("one", 1, 20), ("one", 2, 9), ("one", 2, None)):
+                sample("end", *args)
+                with self.assertRaises(ValueError):
+                    collator.cpu_window(prefix, "one")
+
     def test_incomplete_or_unreadable_siblings_cannot_supply_comparison(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

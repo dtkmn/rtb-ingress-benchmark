@@ -195,6 +195,7 @@ def complete():
     return report, [service], images, sources, 'gate', envelope
 
 
+@patch.dict(os.environ, BENCHMARK_DELIVERY_MODE='confirm', BENCHMARK_KAFKA_ACKS='1')
 class GateGuards(unittest.TestCase):
     def test_compose_accepts_only_distinct_receiver_names(self):
         with patch.object(gate, 'json_command') as command:
@@ -210,6 +211,46 @@ class GateGuards(unittest.TestCase):
         self.assertEqual(gate.verify_summary(*values), [])
         self.assertEqual(len(values[0]['profiles']), 6)
         self.assertEqual([len(p['cases']) for p in values[0]['profiles']], [64, 18] * 3)
+
+    def test_enqueue_ack_selection_only_applies_to_enqueue_profiles(self):
+        runner = gate.Gate.__new__(gate.Gate)
+        runner.base = {'services': {'go-receiver': {'environment': {}}}}
+        runner.out, runner.project, runner.token = Path('.'), 'test', 'fixture-token'
+
+        def acks(mode, **options):
+            _, _, config, _ = runner.profile_config('go-receiver', mode, **options)
+            return config['services']['go-receiver']['environment']['BENCHMARK_KAFKA_ACKS']
+
+        for mode, setting, expected in (('', '', '1'), ('http-only', '0', '1'), ('confirm', 'all', '1'),
+                                        ('enqueue', '', '1'), ('enqueue', '1', '1'), ('enqueue', '0', '0'),
+                                        ('enqueue', 'all', 'all'), ('enqueue', 'none', '0'), ('enqueue', '-1', 'all')):
+            with self.subTest(mode=mode, setting=setting), patch.object(Path, 'write_text'), \
+                    patch.dict(os.environ, BENCHMARK_DELIVERY_MODE=mode, BENCHMARK_KAFKA_ACKS=setting):
+                self.assertEqual(acks('enqueue'), expected)
+                self.assertEqual(acks('enqueue', faults=True), expected)
+                self.assertEqual(acks('http-only'), '0')
+                self.assertEqual(acks('confirm'), '1')
+                self.assertEqual(acks('confirm', ack_zero=True), '0')
+
+    def test_cached_enqueue_requires_matching_explicit_acks_in_both_profiles(self):
+        values = complete()
+        enqueue = [p for p in values[0]['profiles'] if p['mode'] == 'enqueue']
+        for item in enqueue:
+            env = item['runtime_inspection']['Config']['Env']
+            env.remove('BENCHMARK_KAFKA_ACKS=1')
+            self.assertTrue(gate.verify_summary(*values), 'Missing container acks defaulted to 1')
+            env.extend(['BENCHMARK_KAFKA_ACKS=0', 'BENCHMARK_KAFKA_ACKS=1'])
+            self.assertTrue(gate.verify_summary(*values), 'Conflicting container acks ignored')
+            env.remove('BENCHMARK_KAFKA_ACKS=0')
+        with patch.dict(os.environ, BENCHMARK_DELIVERY_MODE='enqueue', BENCHMARK_KAFKA_ACKS='0'):
+            self.assertTrue(gate.verify_summary(*values), 'Leader-ack evidence reused for acks=0')
+            for item in enqueue:
+                env = item['runtime_inspection']['Config']['Env']
+                env[env.index('BENCHMARK_KAFKA_ACKS=1')] = 'BENCHMARK_KAFKA_ACKS=0'
+            self.assertTrue(gate.verify_summary(*values), 'SDK controls still show leader acknowledgements')
+            enqueue[0]['runtime_snapshots'][0]['producer']['controls']['acks'].update(requested=0, applied=0, effective=0)
+            self.assertEqual(gate.verify_summary(*values), [])
+        self.assertTrue(gate.verify_summary(*values), 'Legacy evidence reused for the default gate')
 
     def test_cached_go_profile_cannot_claim_actix_header_rejection(self):
         values = complete()
@@ -398,6 +439,8 @@ class GateGuards(unittest.TestCase):
             for name in ('docker', 'k6'):
                 path = bin_dir / name
                 version = 'if [ "$1" = "version" ] || { [ "$1" = "compose" ] && [ "$2" = "version" ]; }; then printf "fixture-version\\n"; exit 0; fi\n' if name == 'docker' else ''
+                if name == 'docker':
+                    version += 'if [ "$1 $2" = "context inspect" ]; then echo unix:///fixture.sock; exit 0; fi\n'
                 path.write_text('#!/bin/sh\n' + version + 'printf "%s\\n" "' + name + '" >> "$F5_FORBIDDEN_MARKER"\nexit 77\n')
                 path.chmod(0o755)
             env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],

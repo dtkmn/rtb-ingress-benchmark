@@ -25,14 +25,25 @@ class ImageBindingTests(unittest.TestCase):
             env = {key: os.environ[key] for key in ('HOME', 'PATH', 'DOCKER_CONFIG') if key in os.environ}
             env.update(PATH=tmp + os.pathsep + env['PATH'], DOCKER_HOST=f'unix://{tmp}/offline.sock',
                        COMPOSE_ENV_FILES=os.devnull, BENCHMARK_VALIDATE_ONLY='1', OUT_DIR=str(output))
-            result = subprocess.run(['/bin/bash', str(MATRIX)], cwd=tmp, env=env,
+            for mode in ('confirm', 'enqueue', 'http-only'):
+                result = subprocess.run(['/bin/bash', str(MATRIX)], cwd=tmp,
+                                        env=dict(env, BENCHMARK_DELIVERY_MODE=mode),
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f'preset=strict-1 fairness_profile=strict-1 delivery_mode={mode} acks=1', result.stdout)
+                self.assertEqual(result.stdout.split('services=')[-1].split(), [
+                    'quarkus-receiver', 'quarkus-receiver-native', 'go-receiver', 'rust-receiver',
+                    'python-receiver', 'spring-receiver', 'node-receiver'])
+            result = subprocess.run(['/bin/bash', str(MATRIX)], cwd=tmp,
+                                    env=dict(env, BENCHMARK_PRESET='custom', BENCHMARK_DELIVERY_MODE='enqueue'),
                                     capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn('preset=strict-1', result.stdout)
+            self.assertIn('fairness_profile=fixed-envelope delivery_mode=enqueue acks=0', result.stdout)
+            self.assertIn('spring-virtual-receiver', result.stdout)
             self.assertFalse(output.exists())
 
     def run_matrix(self, *, cached=True, report=None, actual=None, services=('go-receiver',),
-                   runtime_fail=False, strict=False, stats_fail=False, reuse_output=False):
+                   runtime_fail=False, strict=False, stats_fail=False, reuse_output=False, override=''):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -80,7 +91,8 @@ elif name == 'git':
 elif name == 'docker':
     event('docker', args=args)
     if args[:1] == ['version'] or args[:2] == ['compose', 'version']: print('fixture-version')
-    elif args[:2] == ['compose', 'ps']: print('container-' + args[-1])
+    elif args[:2] == ['context', 'inspect']: print('unix:///fixture.sock')
+    elif args[:2] == ['compose', 'ps']: print(format(list(json.loads(os.environ['BINDING_ACTUAL'])).index(args[-1]), '064x'))
     elif args[:2] == ['compose', 'exec']:
         if '--list' in args: print('bids-strict-1')
         if '--describe' in args: print('Topic: bids-strict-1 PartitionCount: 1 ReplicationFactor: 1')
@@ -88,10 +100,12 @@ elif name == 'docker':
         if '--format' in args:
             print('2026-10-15T00:00:00Z' if 'StartedAt' in args[args.index('--format')+1] else 'running')
         else:
-            service = args[-1].removeprefix('container-')
+            service = list(json.loads(os.environ['BINDING_ACTUAL']))[int(args[-1], 16)]
             actual = json.loads(os.environ['BINDING_ACTUAL'])[service]
+            env = [key + '=' + os.environ[key] for key in ('BENCHMARK_DELIVERY_MODE', 'BENCHMARK_KAFKA_ACKS')
+                   if key != os.environ['BINDING_OVERRIDE']]
             print(json.dumps([{'Id': 'c'*64, 'Image': actual,
-                               'Config': {'Image': 'benchmark-local:stable-tag'}, 'State': {'Status': 'running'}}]))
+                               'Config': {'Env': env, 'Image': 'benchmark-local:stable-tag'}, 'State': {'Status': 'running'}}]))
     elif args[:1] == ['stats']:
         print('{}')
         if os.environ['BINDING_STATS_FAIL'] == '1': sys.exit(42)
@@ -121,7 +135,7 @@ else:
                    BENCHMARK_SERVICES=' '.join(services), BENCHMARK_CONFORMANCE_REPORT=str(report_path) if cached else '',
                    BINDING_EVENTS=str(events), BINDING_REPORT=json.dumps(report), BINDING_ACTUAL=json.dumps(actual),
                    BINDING_REAL_PYTHON=sys.executable, BINDING_RUNTIME_FAIL='1' if runtime_fail else '0',
-                   BINDING_STATS_FAIL='1' if stats_fail else '0')
+                   BINDING_STATS_FAIL='1' if stats_fail else '0', BINDING_OVERRIDE=override)
         if strict:
             for key in ('BENCHMARK_PRESET', 'BENCHMARK_DELIVERY_MODE', 'BENCHMARK_FAIRNESS_PROFILE'):
                 del env[key]
@@ -138,6 +152,13 @@ else:
         self.assertEqual(sum('--describe' in e.get('args', []) for e in calls), 1)
         self.assertIn('benchmark_preset=strict-1', (output / 'run-meta.txt').read_text())
         self.assertTrue(any(e['kind'] == 'collate' for e in calls))
+
+    def test_timed_mode_and_acks_must_match_before_warmup(self):
+        for key in ('BENCHMARK_DELIVERY_MODE', 'BENCHMARK_KAFKA_ACKS'):
+            result, calls, _, _ = self.run_matrix(strict=True, override=key)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(key, result.stderr)
+            self.assertFalse(any(e['kind'] == 'k6' for e in calls))
 
     def test_reused_output_cannot_overwrite_an_earlier_run(self):
         result, calls, output, _ = self.run_matrix(reuse_output=True)
