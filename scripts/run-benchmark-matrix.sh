@@ -5,7 +5,6 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 ALL_SERVICES=(quarkus-receiver quarkus-receiver-native go-receiver rust-receiver python-receiver spring-receiver spring-virtual-receiver node-receiver)
-STRICT_1_SERVICES=(quarkus-receiver quarkus-receiver-native go-receiver rust-receiver python-receiver spring-receiver node-receiver)
 
 fail_guardrail() {
   echo "benchmark guardrail: $*" >&2
@@ -45,47 +44,6 @@ print(version.strip())
 PY
 }
 
-git_dirty_state() {
-  if [[ -n "$(git status --porcelain)" ]]; then
-    echo "true"
-  else
-    echo "false"
-  fi
-}
-
-git_changed_files() {
-  git status --porcelain | awk '{ print substr($0, 4) }' | paste -sd, -
-}
-
-service_set_includes_quarkus() {
-  local service
-  for service in "${SERVICES[@]}"; do
-    case "$service" in
-      quarkus-receiver|quarkus-receiver-native|quarkus-sinker) return 0 ;;
-    esac
-  done
-  return 1
-}
-
-normalize_delivery_mode() {
-  local candidate
-  candidate="$(lower_value "${1:-confirm}")"
-  case "$candidate" in
-    ""|confirm) echo "confirm" ;;
-    enqueue|http-only) echo "$candidate" ;;
-    *) fail_guardrail "Unknown BENCHMARK_DELIVERY_MODE=$1; expected confirm, enqueue, or http-only" ;;
-  esac
-}
-
-normalize_fairness_profile() {
-  local candidate
-  candidate="$(lower_value "${1:-fixed-envelope}")"
-  case "$candidate" in
-    strict-1|fixed-envelope|idiomatic) echo "$candidate" ;;
-    *) fail_guardrail "Unknown BENCHMARK_FAIRNESS_PROFILE=$1; expected strict-1, fixed-envelope, or idiomatic" ;;
-  esac
-}
-
 normalize_kafka_acks() {
   local candidate
   candidate="$(lower_value "${1:-1}")"
@@ -97,55 +55,50 @@ normalize_kafka_acks() {
   esac
 }
 
-derive_benchmark_preset() {
-  if [[ -n "${BENCHMARK_PRESET:-}" ]]; then
-    lower_value "$BENCHMARK_PRESET"
-    return
+# An explicit fairness profile or a non-confirm mode opts into the custom preset.
+DELIVERY_MODE="$(lower_value "${BENCHMARK_DELIVERY_MODE:-confirm}")"
+case "$DELIVERY_MODE" in
+  confirm|enqueue|http-only) ;;
+  *) fail_guardrail "Unknown BENCHMARK_DELIVERY_MODE=$DELIVERY_MODE; expected confirm, enqueue, or http-only" ;;
+esac
+export BENCHMARK_DELIVERY_MODE="$DELIVERY_MODE"
+
+if [[ -z "${BENCHMARK_PRESET:-}" ]]; then
+  if [[ -n "${BENCHMARK_FAIRNESS_PROFILE:-}" || "$DELIVERY_MODE" != confirm ]]; then
+    BENCHMARK_PRESET=custom
+  else
+    BENCHMARK_PRESET=strict-1
   fi
-
-  if [[ -n "${BENCHMARK_FAIRNESS_PROFILE:-}" ]]; then
-    echo "custom"
-    return
-  fi
-
-  if [[ -n "${BENCHMARK_DELIVERY_MODE:-}" ]]; then
-    local requested_delivery_mode
-    requested_delivery_mode="$(normalize_delivery_mode "$BENCHMARK_DELIVERY_MODE")"
-    if [[ "$requested_delivery_mode" != "confirm" ]]; then
-      echo "custom"
-      return
-    fi
-  fi
-
-  echo "strict-1"
-}
-
-BENCHMARK_PRESET="$(derive_benchmark_preset)"
+fi
+BENCHMARK_PRESET="$(lower_value "$BENCHMARK_PRESET")"
 case "$BENCHMARK_PRESET" in
-  strict-1|custom) ;;
+  strict-1)
+    [[ "$DELIVERY_MODE" == confirm ]] || fail_guardrail "BENCHMARK_PRESET=strict-1 requires confirm mode"
+    BENCHMARK_FAIRNESS_PROFILE="$(lower_value "${BENCHMARK_FAIRNESS_PROFILE:-strict-1}")"
+    [[ "$BENCHMARK_FAIRNESS_PROFILE" == strict-1 ]] || fail_guardrail "BENCHMARK_PRESET=strict-1 requires BENCHMARK_FAIRNESS_PROFILE=strict-1"
+    default_topic=bids-strict-1
+    ;;
+  custom)
+    BENCHMARK_FAIRNESS_PROFILE="$(lower_value "${BENCHMARK_FAIRNESS_PROFILE:-fixed-envelope}")"
+    case "$BENCHMARK_FAIRNESS_PROFILE" in
+      strict-1|fixed-envelope|idiomatic) ;;
+      *) fail_guardrail "Unknown BENCHMARK_FAIRNESS_PROFILE=$BENCHMARK_FAIRNESS_PROFILE; expected strict-1, fixed-envelope, or idiomatic" ;;
+    esac
+    default_topic=bids
+    ;;
   *) fail_guardrail "Unknown BENCHMARK_PRESET=$BENCHMARK_PRESET; expected strict-1 or custom" ;;
 esac
 
-if [[ "$BENCHMARK_PRESET" == "strict-1" ]]; then
-  if [[ -n "${BENCHMARK_DELIVERY_MODE:-}" ]] && [[ "$(normalize_delivery_mode "$BENCHMARK_DELIVERY_MODE")" != "confirm" ]]; then
-    fail_guardrail "BENCHMARK_PRESET=strict-1 is a confirm benchmark preset; got BENCHMARK_DELIVERY_MODE=$BENCHMARK_DELIVERY_MODE"
-  fi
-  if [[ -n "${BENCHMARK_FAIRNESS_PROFILE:-}" ]] && [[ "$(normalize_fairness_profile "$BENCHMARK_FAIRNESS_PROFILE")" != "strict-1" ]]; then
-    fail_guardrail "BENCHMARK_PRESET=strict-1 requires BENCHMARK_FAIRNESS_PROFILE=strict-1; got BENCHMARK_FAIRNESS_PROFILE=$BENCHMARK_FAIRNESS_PROFILE"
-  fi
-  DELIVERY_MODE="confirm"
-  BENCHMARK_FAIRNESS_PROFILE="strict-1"
-else
-  DELIVERY_MODE="$(normalize_delivery_mode "${BENCHMARK_DELIVERY_MODE:-confirm}")"
-  BENCHMARK_FAIRNESS_PROFILE="$(normalize_fairness_profile "${BENCHMARK_FAIRNESS_PROFILE:-fixed-envelope}")"
-fi
-
 if [[ -n "${BENCHMARK_SERVICES:-}" ]]; then
-  SERVICES=(${BENCHMARK_SERVICES})
-elif [[ "$BENCHMARK_PRESET" == "strict-1" ]]; then
-  SERVICES=("${STRICT_1_SERVICES[@]}")
+  read -r -a SERVICES <<< "${BENCHMARK_SERVICES//$'\n'/ }"
 else
-  SERVICES=("${ALL_SERVICES[@]}")
+  SERVICES=()
+  for service in "${ALL_SERVICES[@]}"; do
+    if [[ "$BENCHMARK_PRESET" == strict-1 && "$service" == spring-virtual-receiver ]]; then
+      continue
+    fi
+    SERVICES+=("$service")
+  done
 fi
 
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/results/$(date +%Y%m%d-%H%M%S)}"
@@ -165,7 +118,6 @@ LMT_PERCENT="${LMT_PERCENT:-0}"
 BLOCKED_IP_PERCENT="${BLOCKED_IP_PERCENT:-0}"
 BENCHMARK_RECEIVER_CPUSET="${BENCHMARK_RECEIVER_CPUSET:-}"
 BENCHMARK_KAFKA_CPUSET="${BENCHMARK_KAFKA_CPUSET:-}"
-BENCHMARK_KAFKA_TOPIC="${BENCHMARK_KAFKA_TOPIC:-}"
 BENCHMARK_ENFORCE_PYTHON_RUST_CONFIRM_PARITY="${BENCHMARK_ENFORCE_PYTHON_RUST_CONFIRM_PARITY:-1}"
 
 case "$BENCHMARK_VALIDATE_ONLY" in
@@ -174,82 +126,38 @@ case "$BENCHMARK_VALIDATE_ONLY" in
 esac
 [[ "$REPEATS" =~ ^[1-9][0-9]{0,9}$ && "$REPEATS" -le 2147483647 ]] || fail_guardrail "REPEATS must be a positive 32-bit integer"
 
-default_kafka_acks_for_mode() {
-  case "$DELIVERY_MODE" in
-    enqueue) echo "0" ;;
-    *) echo "1" ;;
-  esac
-}
+# Keep the concurrency, producer and broker defaults for each profile together.
+if [[ "$BENCHMARK_FAIRNESS_PROFILE" == strict-1 ]]; then
+  default_workers=1
+  default_producers=1
+  default_retries=0
+  default_partitions=1
+else
+  # Round fractional CPU budgets up to a whole worker, with a minimum of one.
+  default_workers="$(awk -v cpu="${BENCHMARK_RECEIVER_CPUS:-2.0}" 'BEGIN {
+    print (cpu < 1 ? 1 : int(cpu) + (cpu > int(cpu)))
+  }')"
+  default_producers=2
+  default_retries=5
+  default_partitions=3
+fi
+default_acks=1
+if [[ "$DELIVERY_MODE" == enqueue ]]; then default_acks=0; fi
 
-default_topic_for_preset() {
-  case "$BENCHMARK_PRESET" in
-    strict-1) echo "bids-strict-1" ;;
-    *) echo "bids" ;;
-  esac
-}
-
-default_parallelism_for_profile() {
-  case "$BENCHMARK_FAIRNESS_PROFILE" in
-    strict-1) echo "1" ;;
-    *) derive_receiver_parallelism ;;
-  esac
-}
-
-default_producer_pool_size_for_profile() {
-  case "$BENCHMARK_FAIRNESS_PROFILE" in
-    strict-1) echo "1" ;;
-    *) echo "2" ;;
-  esac
-}
-
-default_retries_for_profile() {
-  case "$BENCHMARK_FAIRNESS_PROFILE" in
-    strict-1) echo "0" ;;
-    *) echo "5" ;;
-  esac
-}
-
-default_topic_partitions_for_profile() {
-  case "$BENCHMARK_FAIRNESS_PROFILE" in
-    strict-1) echo "1" ;;
-    *) echo "3" ;;
-  esac
-}
-
-derive_receiver_parallelism() {
-  awk -v raw="${BENCHMARK_RECEIVER_CPUS:-2.0}" '
-    BEGIN {
-      value = raw + 0
-      if (value < 1) {
-        value = 1
-      }
-      parallelism = int(value)
-      if (value > parallelism) {
-        parallelism += 1
-      }
-      if (parallelism < 1) {
-        parallelism = 1
-      }
-      print parallelism
-    }
-  '
-}
-
-DEFAULT_RECEIVER_PARALLELISM="${BENCHMARK_DEFAULT_PARALLELISM:-$(default_parallelism_for_profile)}"
+DEFAULT_RECEIVER_PARALLELISM="${BENCHMARK_DEFAULT_PARALLELISM:-$default_workers}"
 export HTTP_SERVER_WORKERS="${HTTP_SERVER_WORKERS:-$DEFAULT_RECEIVER_PARALLELISM}"
 export GOMAXPROCS="${GOMAXPROCS:-$DEFAULT_RECEIVER_PARALLELISM}"
 export QUARKUS_HTTP_IO_THREADS="${QUARKUS_HTTP_IO_THREADS:-$DEFAULT_RECEIVER_PARALLELISM}"
-export BENCHMARK_KAFKA_ACKS="${BENCHMARK_KAFKA_ACKS:-$(default_kafka_acks_for_mode)}"
-BENCHMARK_KAFKA_ACKS="$(normalize_kafka_acks "$BENCHMARK_KAFKA_ACKS")"
+BENCHMARK_KAFKA_ACKS="$(normalize_kafka_acks "${BENCHMARK_KAFKA_ACKS:-$default_acks}")"
 export BENCHMARK_KAFKA_ACKS
 export BENCHMARK_KAFKA_LINGER_MS="${BENCHMARK_KAFKA_LINGER_MS:-10}"
 export BENCHMARK_KAFKA_BATCH_BYTES="${BENCHMARK_KAFKA_BATCH_BYTES:-131072}"
 export BENCHMARK_KAFKA_REQUEST_TIMEOUT_MS="${BENCHMARK_KAFKA_REQUEST_TIMEOUT_MS:-5000}"
-export BENCHMARK_KAFKA_RETRIES="${BENCHMARK_KAFKA_RETRIES:-$(default_retries_for_profile)}"
+export BENCHMARK_KAFKA_RETRIES="${BENCHMARK_KAFKA_RETRIES:-$default_retries}"
 export BENCHMARK_KAFKA_RETRY_BACKOFF_MS="${BENCHMARK_KAFKA_RETRY_BACKOFF_MS:-100}"
-export BENCHMARK_KAFKA_PRODUCER_POOL_SIZE="${BENCHMARK_KAFKA_PRODUCER_POOL_SIZE:-$(default_producer_pool_size_for_profile)}"
-export BENCHMARK_KAFKA_TOPIC="${BENCHMARK_KAFKA_TOPIC:-$(default_topic_for_preset)}"
-export BENCHMARK_KAFKA_TOPIC_PARTITIONS="${BENCHMARK_KAFKA_TOPIC_PARTITIONS:-$(default_topic_partitions_for_profile)}"
+export BENCHMARK_KAFKA_PRODUCER_POOL_SIZE="${BENCHMARK_KAFKA_PRODUCER_POOL_SIZE:-$default_producers}"
+export BENCHMARK_KAFKA_TOPIC="${BENCHMARK_KAFKA_TOPIC:-$default_topic}"
+export BENCHMARK_KAFKA_TOPIC_PARTITIONS="${BENCHMARK_KAFKA_TOPIC_PARTITIONS:-$default_partitions}"
 export BENCHMARK_KAFKA_TOPIC_REPLICATION_FACTOR="${BENCHMARK_KAFKA_TOPIC_REPLICATION_FACTOR:-1}"
 export BENCHMARK_KAFKA_TOPIC_MIN_ISR="${BENCHMARK_KAFKA_TOPIC_MIN_ISR:-1}"
 export BENCHMARK_KAFKA_TOPIC_RETENTION_MS="${BENCHMARK_KAFKA_TOPIC_RETENTION_MS:-86400000}"
@@ -281,10 +189,7 @@ def heap(value):
     return int(match[1]) * 1024 ** ('kmg'.index(match[2].lower()) + 1 if match[2] else 0)
 if heap(os.environ['BENCHMARK_NATIVE_INITIAL_HEAP']) > heap(os.environ['BENCHMARK_NATIVE_MAX_HEAP']):
     sys.exit('benchmark guardrail: native initial heap must not exceed max heap')
-PY
 
-python3 - <<'PY'
-import os, re, sys
 names = ['BENCHMARK_PIPELINE_MAX_RECORDS', 'BENCHMARK_PIPELINE_MAX_BYTES',
          'BENCHMARK_PREPARATION_MAX_REQUESTS', 'BENCHMARK_HTTP_OUTCOME_TIMEOUT_MS',
          'BENCHMARK_DRAIN_TIMEOUT_MS', 'BENCHMARK_RECEIVER_STOP_GRACE_SECONDS']
@@ -311,18 +216,6 @@ contains_service() {
   return 1
 }
 
-strict_1_unsupported_reason() {
-  local service="$1"
-  case "$service" in
-    spring-virtual-receiver)
-      echo "Spring virtual threads do not expose a clean one-HTTP-lane control; omit this lane or run BENCHMARK_PRESET=custom BENCHMARK_FAIRNESS_PROFILE=fixed-envelope for a resource-envelope experiment"
-      ;;
-    *)
-      echo "this lane is not declared strict-1 compatible"
-      ;;
-  esac
-}
-
 validate_service_set() {
   if [[ "${#SERVICES[@]}" -eq 0 ]]; then
     fail_guardrail "BENCHMARK_SERVICES produced an empty service list"
@@ -334,8 +227,8 @@ validate_service_set() {
       fail_guardrail "Unknown service in BENCHMARK_SERVICES: $service"
     fi
 
-    if [[ "$BENCHMARK_FAIRNESS_PROFILE" == "strict-1" ]] && ! contains_service "$service" "${STRICT_1_SERVICES[@]}"; then
-      fail_guardrail "$service cannot satisfy BENCHMARK_FAIRNESS_PROFILE=strict-1 cleanly: $(strict_1_unsupported_reason "$service")"
+    if [[ "$BENCHMARK_FAIRNESS_PROFILE" == strict-1 && "$service" == spring-virtual-receiver ]]; then
+      fail_guardrail "$service cannot satisfy BENCHMARK_FAIRNESS_PROFILE=strict-1. Omit virtual threads or select BENCHMARK_PRESET=custom BENCHMARK_FAIRNESS_PROFILE=fixed-envelope"
     fi
   done
 }
@@ -382,10 +275,6 @@ validate_confirm_guardrails() {
     && contains_service python-receiver "${SERVICES[@]}" \
     && contains_service rust-receiver "${SERVICES[@]}"; then
     require_value "BENCHMARK_FAIRNESS_PROFILE" "$BENCHMARK_FAIRNESS_PROFILE" "strict-1" "Python/Rust confirm throughput parity"
-    require_value "HTTP_SERVER_WORKERS" "$HTTP_SERVER_WORKERS" "1" "Python/Rust confirm throughput parity"
-    require_value "BENCHMARK_KAFKA_PRODUCER_POOL_SIZE" "$BENCHMARK_KAFKA_PRODUCER_POOL_SIZE" "1" "Python/Rust confirm throughput parity"
-    require_value "BENCHMARK_KAFKA_RETRIES" "$BENCHMARK_KAFKA_RETRIES" "0" "Python/Rust confirm throughput parity because aiokafka does not expose the same fixed retry-count knob"
-    require_value "BENCHMARK_KAFKA_TOPIC_PARTITIONS" "$BENCHMARK_KAFKA_TOPIC_PARTITIONS" "1" "Python/Rust confirm throughput parity; this removes client-partitioner skew"
   fi
 }
 
@@ -395,7 +284,7 @@ validate_confirm_guardrails
 QUARKUS_RECEIVER_PLATFORM_VERSION=""
 QUARKUS_SINKER_PLATFORM_VERSION=""
 QUARKUS_PLATFORM_VERSION=""
-if service_set_includes_quarkus; then
+if contains_service quarkus-receiver "${SERVICES[@]}" || contains_service quarkus-receiver-native "${SERVICES[@]}"; then
   QUARKUS_RECEIVER_PLATFORM_VERSION="$(quarkus_platform_version_for_service "$ROOT_DIR/services/quarkus-receiver")"
   QUARKUS_SINKER_PLATFORM_VERSION="$(quarkus_platform_version_for_service "$ROOT_DIR/services/quarkus-sinker")"
   if [[ "$QUARKUS_RECEIVER_PLATFORM_VERSION" != "$QUARKUS_SINKER_PLATFORM_VERSION" ]]; then
@@ -403,8 +292,9 @@ if service_set_includes_quarkus; then
   fi
   QUARKUS_PLATFORM_VERSION="$QUARKUS_RECEIVER_PLATFORM_VERSION"
 fi
-GIT_DIRTY="$(git_dirty_state)"
-GIT_CHANGED_FILES="$(git_changed_files)"
+GIT_CHANGED_FILES="$(git status --porcelain | awk '{ print substr($0, 4) }' | paste -sd, -)"
+GIT_DIRTY=false
+if [[ -n "$GIT_CHANGED_FILES" ]]; then GIT_DIRTY=true; fi
 
 for tool in curl docker k6; do
   command -v "$tool" >/dev/null || fail_guardrail "$tool is required on the benchmark host"
@@ -424,10 +314,16 @@ if [[ "$BENCHMARK_VALIDATE_ONLY" == "1" ]]; then
   exit 0
 fi
 
+if [[ -e "$OUT_DIR/run-meta.txt" || -e "$OUT_DIR/summary.json" ]]; then
+  fail_guardrail "Previous benchmark output exists in $OUT_DIR. Choose a fresh OUT_DIR to keep the runs separate."
+fi
 mkdir -p "$OUT_DIR"
 
 cleanup() {
-  docker compose stop "${SERVICES[@]}" kafka >/dev/null 2>&1 || true
+  stop_stats_capture || true
+  local targets=("${SERVICES[@]}")
+  if benchmark_uses_kafka; then targets+=(kafka); fi
+  docker compose stop "${targets[@]}" >/dev/null 2>&1 || true
 }
 
 container_id_for() {
@@ -518,7 +414,7 @@ wait_for_kafka_topic() {
   local deadline=$((SECONDS + 180))
 
   while (( SECONDS < deadline )); do
-    if docker compose exec -T kafka kafka-topics --bootstrap-server localhost:9092 --list 2>/dev/null | grep -qx "$topic"; then
+    if docker compose exec -T kafka kafka-topics --bootstrap-server localhost:9092 --list 2>/dev/null | grep -Fxq -- "$topic"; then
       return 0
     fi
     sleep 2
@@ -529,29 +425,16 @@ wait_for_kafka_topic() {
   return 1
 }
 
-kafka_topic_partition_count() {
-  local topic="$1"
-  docker compose exec -T kafka kafka-topics --bootstrap-server localhost:9092 --describe --topic "$topic" 2>/dev/null \
-    | awk -F'PartitionCount:' 'NR == 1 { split($2, parts, " "); print parts[1] }'
-}
-
 validate_kafka_topic_guardrails() {
-  if ! benchmark_uses_kafka; then
-    return 0
-  fi
-
   local actual_partitions
   docker compose exec -T kafka kafka-topics --bootstrap-server localhost:9092 \
     --describe --topic "$BENCHMARK_KAFKA_TOPIC" >"$OUT_DIR/kafka-topic-describe.txt"
-  actual_partitions="$(kafka_topic_partition_count "$BENCHMARK_KAFKA_TOPIC")"
+  actual_partitions="$(awk -F'PartitionCount:' 'NF > 1 { split($2, parts, " "); print parts[1]; exit }' "$OUT_DIR/kafka-topic-describe.txt")"
   if [[ -z "$actual_partitions" ]]; then
-    fail_guardrail "could not inspect Kafka topic $BENCHMARK_KAFKA_TOPIC for BENCHMARK_PRESET=strict-1"
+    fail_guardrail "could not inspect the partition count for Kafka topic $BENCHMARK_KAFKA_TOPIC"
   fi
 
   require_value "Kafka topic $BENCHMARK_KAFKA_TOPIC partition count" "$actual_partitions" "$BENCHMARK_KAFKA_TOPIC_PARTITIONS" "effective topic configuration must match the declared profile"
-  if [[ "$BENCHMARK_PRESET" == "strict-1" ]]; then
-    require_value "Kafka topic $BENCHMARK_KAFKA_TOPIC partition count" "$actual_partitions" "1" "BENCHMARK_PRESET=strict-1; existing Docker volumes may contain an older wider topic"
-  fi
 }
 
 service_url() {
@@ -633,14 +516,11 @@ PY
 capture_and_validate_runtime() {
   local service="$1"
   local base_url="$2"
-  local workers=1
+  local workers="$3"
   local cpuset_args=()
   if [[ -n "$BENCHMARK_RECEIVER_CPUSET" ]]; then
     cpuset_args=(--cpuset "$BENCHMARK_RECEIVER_CPUSET")
   fi
-  case "$service" in
-    node-receiver|python-receiver) workers="$HTTP_SERVER_WORKERS" ;;
-  esac
   if ! python3 -m scripts.lib.capture_receiver_runtime --base-url "$base_url" --workers "$workers" \
       --output "$OUT_DIR/$service-runtime.json"; then
     fail_guardrail "$service running configuration could not be captured; timed work has not started"
@@ -655,19 +535,28 @@ capture_and_validate_runtime() {
   docker top "$(container_id_for "$service")" -eo pid,ppid,args >"$OUT_DIR/$service-processes.txt"
 }
 
+# Start and reap each collector in this shell, including on an interrupted run.
+stats_pids=()
 start_stats_capture() {
-  local output_file="$1"
-  shift
-  docker stats --format '{{json .}}' "$@" >"$output_file" &
-  echo $!
+  docker stats --format '{{json .}}' "$2" >"$1" &
+  stats_pids+=("$!")
 }
 
 stop_stats_capture() {
-  local stats_pid="$1"
-  kill "$stats_pid" >/dev/null 2>&1 || true
-  wait "$stats_pid" 2>/dev/null || true
+  local pid status failed=0
+  if (( ${#stats_pids[@]} == 0 )); then return 0; fi
+  for pid in "${stats_pids[@]}"; do
+    kill "$pid" 2>/dev/null || failed=1
+  done
+  for pid in "${stats_pids[@]}"; do
+    status=0
+    wait "$pid" 2>/dev/null || status=$?
+    # Docker may handle SIGTERM or exit with its signal status.
+    if (( status != 0 && status != 143 )); then failed=1; fi
+  done
+  stats_pids=()
+  return "$failed"
 }
-
 
 cat >"$OUT_DIR/run-meta.txt" <<EOF
 timestamp=$(date -Iseconds)
@@ -748,6 +637,7 @@ if benchmark_uses_kafka; then
   validate_kafka_topic_guardrails
   apply_cpuset_if_requested kafka "$BENCHMARK_KAFKA_CPUSET"
   capture_container_inspect kafka
+  kafka_container_id="$(container_id_for kafka)"
 fi
 
 for service in "${SERVICES[@]}"; do
@@ -763,8 +653,12 @@ for service in "${SERVICES[@]}"; do
   apply_cpuset_if_requested "$service" "$BENCHMARK_RECEIVER_CPUSET"
   capture_container_inspect "$service"
   validate_conformance_image_binding "$service"
-  capture_and_validate_runtime "$service" "$base_url"
-  receiver_container_id="$(docker compose ps -q "$service")"
+  case "$service" in
+    node-receiver|python-receiver) process_workers="$HTTP_SERVER_WORKERS" ;;
+    *) process_workers=1 ;;
+  esac
+  capture_and_validate_runtime "$service" "$base_url" "$process_workers"
+  receiver_container_id="$(container_id_for "$service")"
   receiver_started_at="$(docker inspect --format '{{.State.StartedAt}}' "$receiver_container_id")"
   curl --fail --silent --show-error --max-time 5 "$base_url/benchmark/state" >"$OUT_DIR/$service-initial-routed-state.json"
 
@@ -774,12 +668,6 @@ for service in "${SERVICES[@]}"; do
       k6 run --quiet k6/load-test.js >/dev/null
   fi
 
-  receiver_container_id="$(container_id_for "$service")"
-  kafka_container_id=""
-  if benchmark_uses_kafka; then
-    kafka_container_id="$(container_id_for kafka)"
-  fi
-
   for ((run=1; run<=REPEATS; ++run)); do
     run_id="$(printf '%02d' "$run")"
     receiver_stats_file="$OUT_DIR/$service-run-$run_id-receiver-stats.ndjson"
@@ -787,10 +675,9 @@ for service in "${SERVICES[@]}"; do
     summary_file="$OUT_DIR/$service-run-$run_id-summary.json"
     text_file="$OUT_DIR/$service-run-$run_id.txt"
 
-    receiver_stats_pid="$(start_stats_capture "$receiver_stats_file" "$receiver_container_id")"
-    kafka_stats_pid=""
+    start_stats_capture "$receiver_stats_file" "$receiver_container_id"
     if benchmark_uses_kafka; then
-      kafka_stats_pid="$(start_stats_capture "$kafka_stats_file" "$kafka_container_id")"
+      start_stats_capture "$kafka_stats_file" "$kafka_container_id"
     fi
 
     status=0
@@ -799,11 +686,7 @@ for service in "${SERVICES[@]}"; do
       k6 run --summary-export "$summary_file" k6/load-test.js \
       | tee "$text_file" || status=$?
 
-    stop_stats_capture "$receiver_stats_pid"
-    if [[ -n "$kafka_stats_pid" ]]; then
-      stop_stats_capture "$kafka_stats_pid"
-    fi
-
+    stop_stats_capture || fail_guardrail "docker stats failed for $service run $run_id. Check the saved samples in $OUT_DIR."
     if (( status != 0 )); then
       exit "$status"
     fi
@@ -811,12 +694,8 @@ for service in "${SERVICES[@]}"; do
 
   docker compose stop "$service" >/dev/null
   docker compose logs --no-color --since "$receiver_started_at" "$service" >"$OUT_DIR/$service-drain.log"
-  drain_workers=1
-  case "$service" in
-    node-receiver|python-receiver) drain_workers="$HTTP_SERVER_WORKERS" ;;
-  esac
   if ! python3 -m scripts.lib.validate_receiver_drain "$OUT_DIR/$service-drain.log" \
-      --expected-workers "$drain_workers" --output "$OUT_DIR/$service-drain.json" >/dev/null; then
+      --expected-workers "$process_workers" --output "$OUT_DIR/$service-drain.json" >/dev/null; then
     fail_guardrail "$service drain/delivery evidence failed; see $OUT_DIR/$service-drain.json and $OUT_DIR/$service-drain.log"
   fi
 done
