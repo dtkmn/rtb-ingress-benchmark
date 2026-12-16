@@ -34,7 +34,7 @@ COPY --chown=quarkus:quarkus pom.xml ./
 
 # Retry repository failures during dependency resolution only.
 RUN for attempt in 1 2 3; do \
-      ./mvnw dependency:go-offline -B -ntp && exit 0; \
+      ./mvnw dependency:go-offline -B -ntp -Dnative && exit 0; \
       if [ "$attempt" -lt 3 ]; then \
         echo "Retrying Maven dependency download ($attempt/3)"; \
         sleep "$((attempt * 15))"; \
