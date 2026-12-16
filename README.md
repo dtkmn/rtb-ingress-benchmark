@@ -420,7 +420,7 @@ BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
 
 Validation checks local inputs and renders Compose without starting containers or generating load. For a first run, select one receiver with `BENCHMARK_SERVICES=go-receiver scripts/run-benchmark-matrix.sh`. Use a dedicated Compose project with its ports free. The runner starts and stops the selected services. Find the results under `results/<timestamp>/summary.md`.
 
-The matrix runs the [receiver checks](tests/conformance/README.md) before warmup. The helpers in `scripts/lib/` run automatically. The optional repeatability tools in `scripts/repeatability/` are separate from the matrix.
+The matrix runs the [receiver checks](tests/conformance/README.md) before warmup. The helpers in `scripts/lib/` run automatically.
 
 Run the strict-compatible cross-service `confirm` matrix with the same command and no service filter.
 

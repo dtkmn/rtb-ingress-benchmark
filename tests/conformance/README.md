@@ -65,7 +65,7 @@ Run these commands from the repository root with Node.js 24–26, Python 3.10+ a
 ```bash
 npm ci --prefix services/node-receiver --ignore-scripts --no-audit --no-fund
 node scripts/lib/validate-conformance-corpus.mjs
-node --test tests/conformance/checker.test.mjs tests/tooling/test_f6_load_script.mjs
+node --test tests/conformance/checker.test.mjs
 python3 -m unittest discover -s tests/tooling
 ```
 

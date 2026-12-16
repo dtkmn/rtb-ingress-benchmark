@@ -111,12 +111,21 @@ npm ci --prefix services/node-receiver --ignore-scripts --no-audit --no-fund
 BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
 ```
 
-Validation runs without containers or load. For timing, use a dedicated Compose project and stop the example stack first with `docker compose --profile '*' down`. Start with one receiver using `BENCHMARK_SERVICES=go-receiver scripts/run-benchmark-matrix.sh`.
+Validation runs without starting containers or generating load.
+
+To try k6 manually, leave the Quarkus receiver from step 3 running on port 8070.
 
 ```bash
-# Manual k6 run
-BASE_URL=http://localhost:8070 VUS=100 DURATION=30s k6 run k6/load-test.js
+BASE_URL=http://127.0.0.1:8070 VUS=100 DURATION=30s k6 run k6/load-test.js
+```
 
+For the benchmark matrix, stop the example stack first with `docker compose --profile '*' down`. Use a dedicated Compose project. The matrix starts and stops the selected services.
+
+Leave these loopback ports free for the default run. The matrix starts Kafka on `9092`, then runs Quarkus JVM (`8070`), Quarkus native (`8071`), Go (`8072`), Rust (`8073`), Python (`8075`), Spring WebFlux (`8076`) and Node.js (`8077`) in sequence. To try one receiver, run `BENCHMARK_SERVICES=go-receiver scripts/run-benchmark-matrix.sh`.
+
+Choose one of the following commands for a full run. The `custom` examples also run Spring virtual threads on port `8078`.
+
+```bash
 # Run the strict-compatible confirm matrix
 scripts/run-benchmark-matrix.sh
 
@@ -153,12 +162,6 @@ BENCHMARK_KAFKA_BATCH_BYTES=131072 \
 BENCHMARK_KAFKA_REQUEST_TIMEOUT_MS=5000 \
 scripts/run-benchmark-matrix.sh
 ```
-
-The default matrix now includes:
-
-- `python-receiver` on port `8075`
-- `spring-receiver` on port `8076`
-- `node-receiver` on port `8077`
 
 ## Troubleshooting
 
