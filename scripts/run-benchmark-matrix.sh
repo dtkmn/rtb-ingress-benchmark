@@ -677,10 +677,11 @@ for service in "${SERVICES[@]}"; do
   receiver_started_at="$(docker inspect --format '{{.State.StartedAt}}' "$receiver_container_id")"
   curl --fail --silent --show-error --max-time 5 "$base_url/benchmark/state" >"$OUT_DIR/$service-initial-routed-state.json"
 
+  # k6 also runs on Go. Keep the receiver's scheduler limit out of both k6 processes.
   if [[ "$WARMUP_DURATION" != "0s" ]]; then
     BASE_URL="$base_url" DURATION="$WARMUP_DURATION" VUS="$VUS" RATE="$RATE" \
       LMT_PERCENT="$LMT_PERCENT" BLOCKED_IP_PERCENT="$BLOCKED_IP_PERCENT" \
-      k6 run --quiet --summary-export "$OUT_DIR/$service-warmup.json" k6/load-test.js >/dev/null
+      env -u GOMAXPROCS k6 run --quiet --summary-export "$OUT_DIR/$service-warmup.json" k6/load-test.js >/dev/null
   fi
   capture_settled "$OUT_DIR/$service-run-00-settled.json"
 
@@ -698,7 +699,7 @@ for service in "${SERVICES[@]}"; do
     status=0
     BASE_URL="$base_url" DURATION="$DURATION" VUS="$VUS" RATE="$RATE" \
       LMT_PERCENT="$LMT_PERCENT" BLOCKED_IP_PERCENT="$BLOCKED_IP_PERCENT" \
-      k6 run --summary-export "$prefix-summary.json" k6/load-test.js \
+      env -u GOMAXPROCS k6 run --summary-export "$prefix-summary.json" k6/load-test.js \
       | tee "$prefix.txt" || status=$?
 
     if (( status == 0 )); then

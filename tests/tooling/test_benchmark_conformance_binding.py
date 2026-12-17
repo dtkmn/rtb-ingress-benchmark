@@ -89,7 +89,7 @@ if name == 'python3':
 elif name == 'git':
     if args and args[0] == 'rev-parse': print('fixture-head')
 elif name == 'docker':
-    event('docker', args=args)
+    event('docker', args=args, gomaxprocs=os.environ.get('GOMAXPROCS'))
     if args[:1] == ['version'] or args[:2] == ['compose', 'version']: print('fixture-version')
     elif args[:2] == ['context', 'inspect']: print('unix:///fixture.sock')
     elif args[:2] == ['compose', 'ps']: print(format(list(json.loads(os.environ['BINDING_ACTUAL'])).index(args[-1]), '064x'))
@@ -115,7 +115,7 @@ elif name == 'docker':
 elif name == 'curl':
     print('200' if '--write-out' in args else '{}')
 elif name == 'k6':
-    event('k6', base_url=os.environ['BASE_URL'], warmup='--quiet' in args)
+    event('k6', base_url=os.environ['BASE_URL'], warmup='--quiet' in args, gomaxprocs=os.environ.get('GOMAXPROCS'))
     if '--quiet' not in args and os.environ['BINDING_STATS_FAIL'] == '1':
         import time
         time.sleep(0.3)  # Let the failed collector exit before the simulated run finishes.
@@ -145,9 +145,17 @@ else:
         calls = [json.loads(line) for line in events.read_text().splitlines()] if events.exists() else []
         return result, calls, output, report_path
 
+    def assert_go_receiver_isolated_from_k6(self, calls, expected):
+        launches = [e['gomaxprocs'] for e in calls if e['kind'] == 'docker'
+                    and e['args'][:2] == ['compose', 'up'] and e['args'][-1] == 'go-receiver']
+        self.assertEqual(launches, [expected])
+        self.assertEqual([(e['warmup'], e['gomaxprocs']) for e in calls if e['kind'] == 'k6'],
+                         [(True, None), (False, None)])
+
     def test_default_confirm_uses_one_topic_description_for_validation_and_evidence(self):
         result, calls, output, _ = self.run_matrix(strict=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_go_receiver_isolated_from_k6(calls, '1')
         self.assertIn('PartitionCount: 1', (output / 'kafka-topic-describe.txt').read_text())
         self.assertEqual(sum('--describe' in e.get('args', []) for e in calls), 1)
         self.assertIn('benchmark_preset=strict-1', (output / 'run-meta.txt').read_text())
@@ -187,7 +195,7 @@ else:
                 expected_report = report_path if cached else output / 'conformance/summary.json'
                 self.assertEqual(binding['conformance_report'], str(expected_report.resolve()))
                 self.assertIn('conformance_report=' + str(expected_report), (output / 'run-meta.txt').read_text())
-                self.assertEqual([event['warmup'] for event in calls if event['kind'] == 'k6'], [True, False])
+                self.assert_go_receiver_isolated_from_k6(calls, '2')
                 self.assertLess(next(i for i, e in enumerate(calls) if e['kind'] == 'runtime_guard'),
                                 next(i for i, e in enumerate(calls) if e['kind'] == 'k6'))
 
