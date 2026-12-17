@@ -6,12 +6,17 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from scripts.lib import capture_receiver_runtime as collector
 
 
 def snapshot(pid):
     return {'runtime': {'pid': pid}, 'marker': f'worker-{pid}'}
+
+
+def state(**fields):
+    return dict(outstanding=0, outstanding_bytes=0, preparation_count=0, admission_undecided=0) | fields
 
 
 class RuntimeFixture:
@@ -85,6 +90,40 @@ class RuntimeCaptureTests(unittest.TestCase):
 
     def saved(self):
         return json.loads(self.output.read_text())
+
+    def test_settled_waits_for_each_routed_worker_and_keeps_full_state(self):
+        first = state(pid=11, scope='worker_process', admitted=2, client_succeeded=2)
+        second = state(pid=22, scope='worker_process', admitted=1, client_succeeded=1)
+        pending = dict(first, outstanding=1, outstanding_bytes=10, client_succeeded=1)
+        with patch.object(collector.http.client, 'HTTPConnection') as connection:
+            response = connection.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.side_effect = [json.dumps(s).encode() for s in (pending, second, second, first)]
+            collector.capture('http://localhost:8072', 2, self.output, timeout=2, settled=True)
+            self.assertEqual(connection.call_count, 4)
+            connection.return_value.request.assert_called_with('GET', '/benchmark/state')
+        self.assertEqual(self.saved(), [first, second])
+
+    def test_settled_accepts_one_shared_registry_only_after_credits_return(self):
+        final = state(reserved_records=0, reserved_bytes=0)
+        with patch.object(collector, 'fetch', side_effect=[final | {key: 1} for key in final] + [final]):
+            collector.capture('http://localhost:8072', 1, self.output, timeout=2, settled=True)
+        self.assertEqual(self.saved(), [final])
+
+    def test_settled_rejects_invalid_counts_or_missing_worker_identity(self):
+        for workers, value in ((2, state()), (1, state(scope='worker_process')),
+                               (1, state(pid=True)), (1, state(outstanding=False)), (1, {})):
+            with self.subTest(value=value), patch.object(collector, 'fetch', return_value=value):
+                with self.assertRaises(RuntimeError):
+                    collector.capture('http://localhost:8072', workers, self.output, timeout=1, settled=True)
+
+    def test_unsettled_worker_times_out_and_preserves_last_state(self):
+        pending = state(outstanding=1)
+        with patch.object(collector, 'fetch', return_value=pending) as fetch:
+            with self.assertRaisesRegex(RuntimeError, 'settled'):
+                collector.capture('http://localhost:8072', 1, self.output, timeout=.05, settled=True)
+            self.assertLessEqual(fetch.call_count, 2)
+        self.assertEqual(self.saved(), [pending])
 
     def deadline_failure(self, fixture, workers=1):
         started = time.monotonic()

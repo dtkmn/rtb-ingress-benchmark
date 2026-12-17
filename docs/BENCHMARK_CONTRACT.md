@@ -26,34 +26,152 @@ The receiver comparison is only valid when each implementation does the same wor
 - publish to the same Kafka topic
 - return the same HTTP semantics
 
-As of March 9, 2026, the receiver contract is:
+## Receiver contract v1 — target specification
 
-- `400` for malformed or incomplete requests
-- `204` for intentionally filtered requests
-- `200` for accepted requests
+Use this contract to compare receivers under the same workload. For historical results, refer to the contract and settings at the Git revision recorded with each snapshot.
+
+The [input schema](../schema/rtb-receiver-v1.schema.json) and [raw-request corpus](../tests/conformance/corpus.json) accompany this specification. The schema checks decoded input shape; it cannot enforce raw JSON, HTTP headers, filtering, admission or lifecycle rules. The corpus's offline validator checks fixture consistency, not receiver conformance.
+
+### HTTP and raw input
+
+The measured endpoint is `POST /bid-request`. Health and management endpoints are outside this contract.
+
+- Send exactly one `Content-Type` header with case-insensitive `application/json` and an optional `charset=utf-8` parameter. Quoted `"utf-8"` and optional horizontal whitespace are allowed. Handlers return `415` for other parameters, media types, charsets or duplicate fields. For duplicate `Content-Type` fields only, the Rust receiver's HTTP/1 parser returns `400` before the handler runs. All receivers reject the request without admitting a Kafka record.
+- `Content-Encoding` must be absent or one case-insensitive `identity` value. Other or duplicate values return `415`; compressed bodies are not part of this profile.
+- The maximum body is **65,536 actual bytes**, including JSON whitespace, excluding HTTP headers. Enforce the limit during reading, including bodies without `Content-Length`; oversized input returns `413`. Exactly 65,536 bytes is allowed. Input is UTF-8 without a byte-order mark. Invalid UTF-8 returns `400`.
+- Accept one JSON value followed only by JSON whitespace. Malformed syntax, another value, or trailing non-whitespace returns `400`.
+- Reject duplicate decoded object member names at any depth, including escaped spellings of the same name. Reject unpaired Unicode surrogates. Preserve valid Unicode without normalization.
+- Check media/content-encoding headers first (`415`), then body size (`413`), then JSON/schema (`400`). This fixes precedence for requests with multiple contract faults without requiring unsupported media to be buffered. Transport-level failures that prevent a complete request are recorded separately.
+
+### Supported business subset
+
+This is a deliberately small benchmark subset, not full OpenRTB. Unknown members are rejected at every object level. No implicit string, number or boolean coercion is allowed.
+
+| Object | Supported members | Rules |
+|---|---|---|
+| root | `id`, `site`, `app`, `device`, `user` | Non-null object. `id` and `device` required; at least one non-null `site` or `app` object required. Both are allowed. |
+| `site` | `id`, `domain` | Optional string members. Empty object is valid. |
+| `app` | `id`, `bundle` | Optional string members. Empty object is valid. |
+| `device` | `ip`, `os`, `ua`, `lmt` | Required non-null object. Empty input object is valid. |
+| `user` | `id` | Optional string member. Empty object is valid. |
+
+Root `id` must be a string of at most 256 Unicode scalar values containing at least one character outside ASCII whitespace U+0009–U+000D and U+0020. Preserve it verbatim, including surrounding whitespace. Optional strings have a maximum of 4,096 scalar values; empty strings are valid. No IP, domain, bundle or user-agent format validation is performed.
+
+Optional `site`, `app`, `user` and their optional string members may be absent or null; null means absent. `device` cannot be null. `device.lmt` is optional and defaults to `0`. When supplied, it must be a JSON number with the exact mathematical value `0` or `1`; integral forms such as `1.0` and `1e0` are valid. Null, boolean and string forms are invalid, as are numbers rounded into this range by a parser. All input violations return `400`.
+
+### Validation, filtering and record value
+
+Validate the entire request before filtering. A valid request is filtered when `device.lmt` is `1` or the literal, case-sensitive `device.ip` starts with `10.10.`. Filtering returns `204` with an empty body and performs no record serialization, producer admission or Kafka call. An invalid request with a matching filter still returns its validation error.
+
+For valid unfiltered input, retain every supported supplied non-null member, including `site.id`, `device.ua`, both site/app objects, empty objects and empty strings. Omit absent/null optional members. Always emit numeric `device.lmt`, using `0` when omitted. Do not add other members or null padding.
+
+Kafka-mode output is compact UTF-8 JSON. Object order and valid JSON escaping may differ, but decoded content must be equivalent; disclose escaping policy and record actual value/key byte lengths in conformance evidence. The key is the UTF-8 encoding of the original root `id`, and the topic is exactly the configured `BENCHMARK_KAFKA_TOPIC`. One logical admission owns one record and one application dispatch operation. Internal client retries do not create new admissions, but may duplicate broker records. Duplicate request IDs remain separate attempts; this contract promises neither deduplication nor exactly-once delivery.
+
+`http-only` performs the same input validation and filtering, returns `200` with JSON content semantically equal to `{"status":"accepted"}`, and does not initialize Kafka or serialize a Kafka record. Kafka modes return the same success body. Error response bodies are diagnostic and need not match across frameworks.
+
+### Admission and delivery boundaries
+
+`enqueue` returns `200` only after a **receiver-owned local pipeline receipt**: capacity is reserved and a complete immutable topic/key/value record is owned by that bounded pipeline. Calling an SDK or creating a promise is not a receipt. Existing send futures must not be relabelled as owned admission without implementing that ownership and capacity boundary.
+
+Serialize before commitment. Failed serialization or internal record preparation returns `500`; unavailable/closed producer, draining intake, capacity exhaustion or failed admission before commitment returns `503`. Each rejects the valid unfiltered admission candidate and increments `admission_rejected`. A failed immediate or deferred admission receipt never produces `200`. Prefer SDK dispatch after local commitment, so rejected candidates cannot dispatch later.
+
+After commitment, an SDK failure—even an immediately failed SDK future—is a terminal failure of admitted work. It increments `client_failed`; it cannot revoke enqueue's admission response. Keep this separate from a pre-commit failed receipt. A delayed client outcome does not delay enqueue's response.
+
+`confirm` uses the same owned admission and returns `200` only for a successful client delivery outcome, with acknowledgements `1` or `all`. A client failure or HTTP outcome deadline returns `503`. An acknowledgement setting of `0` is an unsupported confirm profile and must be rejected before a comparative run. Even a successful client outcome is not an exactly-once guarantee; acknowledgements `1` do not prove replicated durability.
+
+`enqueue` may use acknowledgements `0`; a successful client outcome in that configuration means client-reported completion, not broker acknowledgement or durable delivery. Client-specific buffering, batching, retry and cancellation capabilities must be recorded rather than asserted equivalent.
+
+### Bounds, deadlines and drain
+
+The controlled profile uses these limits for consistent comparisons. Individual receivers may perform better with different settings. If you change a limit, document the new value and apply it to every receiver before testing.
+
+| Bound | Per receiver container |
+|---|---|
+| Requests preparing a Kafka record | 128 concurrent preparations; reserve before body buffering/preparation |
+| Pipeline record capacity | 1,024 reserved/admitted unresolved records |
+| Pipeline byte capacity | 16 MiB of encoded key plus value bytes; reserved bytes count too |
+| HTTP outcome deadline | 30,000 ms, monotonic, from fully validated unfiltered candidate to response decision |
+| Shutdown drain deadline | 30,000 ms from closing intake |
+| Termination grace | Drain deadline plus at least 10,000 ms; 40,000 ms by default for bounded teardown and process exit |
+
+Preparation permits apply to all modes so pre-admission request work is bounded consistently; exhaustion returns `503`. Release them only when the temporary body/decoded/serialization work has actually ended or transferred ownership. Rejecting or fencing asynchronous work alone does not release its permit while that work remains live. Body buffers remain subject to the 65,536-byte per-request limit. Capacity is shared across a container's workers/producers, or statically partitioned so their totals do not exceed these bounds. Never allocate the full container budget independently to every worker.
+
+Pipeline exhaustion rejects immediately with `503`; do not wait in an unbounded admission queue. Reserved credits are released for a rejected, fenced candidate. Commitment atomically records immutable ownership and admission. Rejected or timed-out pre-commit work cannot later commit or send. Preparation, reserved/admitted record counts, encoded bytes and actual resident memory are separate measurements; the byte budget alone is not proof of staying inside the container memory limit.
+
+An HTTP timeout or disconnect does not prove cancellation of admitted SDK work. Retain its capacity until a terminal client outcome or confirmed producer teardown; a late outcome settles it once. Keep callback/attempt identity separate from request ID and fence duplicate callbacks. If an adapter can start uncancellable SDK work before commitment, it must demonstrate equivalent fencing/accounting or remain unsupported for this profile.
+
+On shutdown, close intake, reject new candidates with `503`, fence unresolved pre-commit work and drain admitted work to the deadline. Snapshot accounting before/after. A successful drain requires zero live preparations, undecided candidates, reserved credits and outstanding records. A drain with terminal failures is settled work, not successful delivery. Residual work becomes `abandoned_unknown` only after producer teardown prevents further callbacks; it may already have reached Kafka. Report a failed/incomplete drain and its record/byte totals. Do not silently discard it or call it a successful benchmark window.
+
+Required aggregate accounting, by internal attempt identity:
+
+```text
+admission_candidates = admitted + admission_rejected + admission_undecided
+admitted = client_succeeded + client_failed + abandoned_unknown + outstanding
+```
+
+Invalid, filtered and HTTP-only requests are not Kafka admission candidates. A candidate starts after full validation/filtering in a Kafka mode, before serialization. Rejection at the preparation-permit gate occurs before validation and increments a separate `preparation_rejected` counter, not `admission_rejected`. Export HTTP status counts, admission rejection reasons, deadline observations, preparation count, outstanding records/bytes and drain result separately. A confirm timeout can coexist with later `client_succeeded`; HTTP outcomes and client outcomes are different counters. Healthy bounded broker checks require one observed record per admitted attempt; injected-failure/retry checks report observed records without asserting exactly-once counts.
+
+### Optional work and conformance gate
+
+The controlled profile disables per-request access/debug logging, distributed tracing/export, body-size metrics and request latency histograms. Retain the aggregate correctness counters above, bounded error diagnostics and lifecycle logs consistently; use the common load generator for timed HTTP latency. Any operational-telemetry comparison is a separately labelled profile with matched scope. The controlled default is selected by `BENCHMARK_TELEMETRY_PROFILE=controlled`. Comparative runs reject other telemetry profiles until a matched operational scope is defined. Quarkus tracing/Micrometer disabling is fixed at build time; Java artifacts reject a runtime attempt to enable operational telemetry. Other optional operational switches do not establish a matched whole-matrix profile. Kafka SDK metrics and client costs vary by client.
+
+Report each required case as pass, fail or unsupported for every applicable image and mode. An unsupported required behavior blocks the comparison. Use observed admission, client and drain events to determine the outcome of fault tests. A fixed delay alone cannot establish completion. The conformance gate must exercise the native binary and broker integration where applicable and pass before timing.
+
+### Runtime evidence retained before timing
+
+`/benchmark/runtime` separates `requested`, `applied`, `effective`, `status` and `evidence`. A missing public getter leaves `effective` null; a matching environment value alone is not readback. Java uses constructor properties normalized by public `ProducerConfig`; Go reads public Writer fields; Rust additionally records a pre-construction native config readback. Python/KafkaJS retain actual constructor/send arguments and explicit public-getter limits. Producer instances and HTTP execution groups are observed separately from total process threads.
+
+Python lacks a fixed retry-count knob. Node lacks the shared linger/batch-byte and application producer-pool knobs. Go has one Writer and maps requested zero linger to its disclosed minimum 1ns timer because literal zero selects the SDK default. Java/Rust pools do not make the whole matrix support strict-2. Client delivery, retry, queue and socket deadlines remain different mechanisms.
+
+Native heap limits reach the executable through explicit `-Xmx`/`-Xms` arguments, with runner defaults `BENCHMARK_NATIVE_MAX_HEAP=512m` and `BENCHMARK_NATIVE_INITIAL_HEAP=128m`. Running max heap/GC is retained separately from container memory. JVM `MaxHeapSize` and usable `Runtime.maxMemory()` are distinct readbacks; Go's GC soft limit, Node's V8 heap ceiling and Python/Rust allocation models are not equivalent hard heap budgets.
 
 ## Benchmark Modes
+
+### Built-image gate before comparative timing
+
+`python3 -m scripts.lib.run_conformance_gate --build` runs the shared raw-input/record corpus,
+healthy broker observations, runtime readback, final drains and opt-in fault
+schedules against all eight images and all modes. It uses an isolated owned
+Compose project and removes its containers/network/broker volume on completion.
+HTTP-only checks run before its broker starts. The fault profile uses one serving
+worker, the default 1,024-record/16-MiB/128-preparation bounds and actual 30-second
+deadlines; controlled transports prove handler/pipeline behavior separately from
+healthy real SDK/broker integration. Adapters require explicit enablement and a
+token; they are unavailable in normal profiles and forbidden for timed work.
+
+The normal matrix invokes this gate for its selected image set before starting
+benchmark services or warmup. A required failed/missing case, unexpected
+unsupported behavior, incomplete accounting/drain or source/image mismatch stops
+the matrix. Confirm acknowledgements zero is recorded only as its declared
+unsupported startup configuration, with actual failed-process evidence.
+
+The gate labels built images with a source-context digest and retains immutable
+image IDs plus the gate/corpus/contract fingerprint and resource envelope.
+`BENCHMARK_CONFORMANCE_REPORT=/absolute/path/to/summary.json` may reuse a successful
+report only when the current image labels/IDs, source, checker/fixtures, resource
+envelope and complete required coverage still match. Reuse verifies evidence; it
+does not rebuild images or accept stale reports. Conformance approval does not
+establish repeatability, an idle host, SDK equivalence or publication readiness.
 
 Use one mode per run and record it with the results.
 
 `confirm`
 
 - Default mode for this repo.
-- The HTTP `200` is returned only after the service receives the Kafka delivery outcome from the client library.
+- The target HTTP `200` requires successful owned admission and a successful Kafka client delivery outcome, as specified above.
 - Default Kafka acknowledgement setting is leader ack (`BENCHMARK_KAFKA_ACKS=1`).
-- Use this for cross-language comparisons you intend to defend.
+- Acknowledgements `0` are unsupported for a confirm comparison. This mode requires the v1 conformance gate before defending a new comparison.
 
 `enqueue`
 
-- The HTTP `200` is returned after the request is accepted into the local producer pipeline.
-- Recommended Kafka acknowledgement setting is `BENCHMARK_KAFKA_ACKS=0`.
-- The matrix runner defaults `BENCHMARK_KAFKA_ACKS` to `0` in this mode unless you override it explicitly.
-- Use this only when you explicitly want a fire-and-forget ingress comparison.
+- The receiver returns HTTP `200` only after its bounded pipeline takes ownership of the record. Dispatch to the Kafka client is a separate step.
+- Standard runs use `acks=1` in the background. HTTP success reports local admission. Later delivery can still fail.
+- The custom preset retains `acks=0` for enqueue unless overridden. Client completion at zero acknowledgements cannot prove broker receipt.
 
 `http-only`
 
 - The HTTP `200` is returned after request parsing, validation, and filtering.
-- Kafka is not started and no producer is initialized.
+- The timed receiver bypasses Kafka and record serialization. The preceding conformance checks still exercise Kafka.
 - Use this to separate framework and JSON handling cost from Kafka client cost.
 
 ## Supported Knobs
@@ -69,6 +187,13 @@ Receiver services read these environment variables:
 - `BENCHMARK_KAFKA_RETRY_BACKOFF_MS=<n>`
 - `BENCHMARK_KAFKA_RETRIES=<n>` when the client library supports an explicit retry count
 - `BENCHMARK_KAFKA_PRODUCER_POOL_SIZE=<n>` when the lane supports explicit producer slots
+- `BENCHMARK_PIPELINE_MAX_RECORDS=1024`
+- `BENCHMARK_PIPELINE_MAX_BYTES=16777216` (encoded key plus value bytes)
+- `BENCHMARK_PREPARATION_MAX_REQUESTS=128`
+- `BENCHMARK_HTTP_OUTCOME_TIMEOUT_MS=30000`
+- `BENCHMARK_DRAIN_TIMEOUT_MS=30000`
+
+Node and Python statically divide the three capacity bounds among `HTTP_SERVER_WORKERS`, rounding down. Their state endpoint reports one routed worker; aggregate its final lifecycle snapshots to obtain container totals. Other lanes share one process registry across their workers/producers. `GET /benchmark/state` exports admission/client identities, outstanding bytes, preparation count, HTTP status counts and lifecycle state; it is outside performance timing.
 
 Worker-style runtimes support:
 
@@ -98,14 +223,16 @@ The load harness supports:
 - `BLOCKED_IP_PERCENT`
 - `BENCHMARK_RECEIVER_CPUS`
 - `BENCHMARK_RECEIVER_MEMORY`
+- `BENCHMARK_RECEIVER_STOP_GRACE_SECONDS=40` (runner requires drain time plus 10 seconds)
 - `BENCHMARK_KAFKA_CPUS`
 - `BENCHMARK_KAFKA_MEMORY`
 - `BENCHMARK_RECEIVER_CPUSET`
 - `BENCHMARK_KAFKA_CPUSET`
 
-`BENCHMARK_PRESET=strict-1` is the first-class preset for topology-normalized cross-service `confirm` runs. It selects:
+The standard `strict-1` preset uses the same seven receivers and unfiltered traffic in all three modes. Kafka settings apply only when Kafka is enabled.
 
-- `BENCHMARK_DELIVERY_MODE=confirm`
+- `BENCHMARK_DELIVERY_MODE=confirm` by default, or `enqueue` or `http-only`
+- `BENCHMARK_KAFKA_ACKS=1`
 - `BENCHMARK_FAIRNESS_PROFILE=strict-1`
 - `HTTP_SERVER_WORKERS=1`
 - `GOMAXPROCS=1`
@@ -119,7 +246,7 @@ The load harness supports:
 
 This is now the default benchmark preset. It also uses a strict-compatible default service set: Quarkus JVM, Quarkus native, Go, Rust, Python/FastAPI, Spring WebFlux, and Node/Fastify. `spring-virtual-receiver` is intentionally excluded because Spring virtual threads do not expose a clean one-HTTP-lane control; if you explicitly include it with `BENCHMARK_PRESET=strict-1`, the runner fails before building or starting receivers. The preset uses `bids-strict-1` by default so old local `bids` topics with three partitions do not block normal strict runs. The runner still inspects the effective Kafka topic after broker startup and fails before benchmarking if the selected topic is wider than one partition.
 
-`BENCHMARK_PRESET=custom` keeps the runner in manual mode. Use it for `http-only`, `enqueue`, Java-only producer-pool experiments, or fixed resource-envelope comparisons.
+`BENCHMARK_PRESET=custom` keeps the runner in manual mode. Use it for producer-pool experiments, fire-and-forget enqueue or fixed resource-envelope comparisons.
 
 When `BENCHMARK_PRESET=custom` and `BENCHMARK_FAIRNESS_PROFILE=fixed-envelope` or `idiomatic` is used, the matrix runner derives a default parallelism from `BENCHMARK_RECEIVER_CPUS` and exports:
 
@@ -161,7 +288,7 @@ Use one of these profiles when interpreting results:
 - One HTTP execution lane where the runtime allows it.
 - One logical Kafka producer lane.
 - One Kafka topic partition, removing client-partitioner skew from the comparison.
-- `BENCHMARK_KAFKA_RETRIES=0`, because Python's `aiokafka` lane does not expose the same fixed retry-count control as Rust/librdkafka.
+- Requested `BENCHMARK_KAFKA_RETRIES=0` for clients with a fixed retry-count control. Python's `aiokafka` does not expose that control, so this setting does not establish zero retries or retry parity across the matrix.
 - No filtered traffic (`LMT_PERCENT=0`, `BLOCKED_IP_PERCENT=0`) in `confirm` mode, so the measured requests actually stay on the Kafka-confirm path.
 - Best current profile for topology-normalized comparisons.
 - Example:
@@ -186,35 +313,37 @@ Do not publish a whole-matrix `strict-2` profile until every lane has an explici
 
 For Python/Rust `confirm` runs, the matrix fails fast unless `BENCHMARK_FAIRNESS_PROFILE=strict-1`, `HTTP_SERVER_WORKERS=1`, `BENCHMARK_KAFKA_PRODUCER_POOL_SIZE=1`, `BENCHMARK_KAFKA_RETRIES=0`, and `BENCHMARK_KAFKA_TOPIC_PARTITIONS=1`. You can disable that protection with `BENCHMARK_ENFORCE_PYTHON_RUST_CONFIRM_PARITY=0`, but then the result is explicitly not an apples-to-apples throughput comparison. The `strict-1` preset leaves this protection on.
 
+The `strict-1` fairness profile requires one HTTP lane in every mode, even with the custom preset. Kafka modes also require one producer lane, one partition and zero requested retries for clients with a fixed retry count. Before timing, the runner reads `/benchmark/runtime` from each serving process, including every Node and Python worker. It checks telemetry settings, Kafka client configuration, parallelism, producer counts, kernel and Docker limits, queue bounds, deadlines and native or JVM heap settings. It verifies the partition count against the broker for every Kafka profile. Retry algorithms can still differ across clients. The conformance gate tests failure handling separately.
+
 ## Kafka Publish Mechanics By Lane
 
-Every accepted request still becomes one Kafka record. No lane performs manual app-level aggregation of multiple HTTP requests into one Kafka batch. Any batching happens inside the Kafka client library, and those client libraries do not behave identically.
+In every lane, `enqueue` returns success once the receiver owns an immutable record in its bounded pipeline. The client may finish before the HTTP response, but only `confirm` waits for the client outcome within the HTTP deadline. A background dispatcher submits each admitted record separately and retains ownership until the client reports an outcome. Batching and retries depend on the Kafka client. The runtime report distinguishes supported controls, constructor arguments and settings read back from the client.
 
 | lane | client library | app payload before send | enqueue behavior | `confirm` waits for | client-side batching and queueing notes | notable caveat |
 |---|---|---|---|---|---|---|
-| `quarkus-receiver`, `quarkus-receiver-native` | Java `KafkaProducer` pool | pre-serialized `byte[]` | selected producer calls `send(record, callback)` and returns immediately in non-confirm modes | Java producer callback completion | Uses Java client `linger.ms`, `batch.size`, retries, `delivery.timeout.ms`, and `BENCHMARK_KAFKA_PRODUCER_POOL_SIZE` | Same producer code in both Quarkus lanes, but different runtime packaging does not make this a pure framework-only comparison once Kafka is in the path |
-| `spring-receiver` | Java `KafkaProducer` pool | pre-serialized `byte[]` | selected producer calls `send(record)` inside a Reactor `Mono` in enqueue mode | Java producer callback bridged into `Mono` completion | Uses the same Java client batching knobs and producer-pool knob as Quarkus | Producer client is similar to Quarkus, but app/runtime integration is different and payload serialization happens before send |
-| `spring-virtual-receiver` | Java `KafkaProducer` pool | pre-serialized `byte[]` | selected producer calls `send(record)` and returns completed future in enqueue mode | Java producer callback bridged into `CompletableFuture` completion | Uses the same Java client batching knobs and producer-pool knob as Quarkus and Spring WebFlux | Virtual threads change the HTTP/runtime side, not the underlying Kafka client semantics |
-| `go-receiver` | `segmentio/kafka-go` `Writer` | pre-serialized `[]byte` | `Writer.Async` is enabled only in enqueue mode | `WriteMessages(...)` return from the writer in confirm mode | Writer batches with `BatchTimeout`, `BatchBytes`, and `LeastBytes` balancing | `kafka-go` writer batching and retry behavior are not a one-to-one match with the Java or librdkafka clients |
-| `rust-receiver` | `librdkafka` `FutureProducer` | pre-serialized `Vec<u8>` with absent optional fields omitted | `send_result(record)` in enqueue mode | `FutureProducer.send(record, queue_timeout)` future completion in confirm mode | Uses `linger.ms`, `batch.size`, retries, internal producer queueing, and explicit queue-timeout retry behavior | Local enqueue retry semantics come from librdkafka and are materially different from Java, `kafka-go`, and `aiokafka` |
-| `python-receiver` | `aiokafka` `AIOKafkaProducer` | pre-serialized `bytes` | `await producer.send(...)` to enqueue and obtain a delivery future | `await delivery_future` in confirm mode | Uses `linger_ms` and `max_batch_size`; local scheduling can wait up to `request_timeout_ms` | `aiokafka` exposes retry backoff but not the same fixed retry-count control as Java, Go, or Rust |
-| `node-receiver` | KafkaJS producer | `Buffer` payload | `producer.send({ messages: [...] })` promise is fired and not awaited after the HTTP response in enqueue mode | `await producer.send(...)` promise in confirm mode | Uses KafkaJS internal buffering; this repo does not have a shared `linger` or `batch.size` equivalent for this lane | KafkaJS confirm mode also forces `maxInFlightRequests=1`, and its batching model is not comparable one-for-one with the other clients |
+| `quarkus-receiver`, `quarkus-receiver-native` | Java `KafkaProducer` pool | owned compact `byte[]` value/key | bounded receipt, then background dispatch | pipeline client outcome from producer callback/failure | Java batching/retry knobs and producer-pool setting | Same application code, distinct JVM/native packaging |
+| `spring-receiver` | Java `KafkaProducer` pool | owned compact `byte[]` value/key | bounded receipt, then background dispatch | pipeline client outcome bridged into Reactor | Java batching/retry knobs and producer-pool setting | Reactive HTTP integration remains part of the measured path |
+| `spring-virtual-receiver` | Java `KafkaProducer` pool | owned compact `byte[]` value/key | bounded receipt, then background dispatch | pipeline client outcome joined on virtual thread | Java batching/retry knobs and producer-pool setting | Virtual threads do not change the client guarantee |
+| `go-receiver` | `segmentio/kafka-go` `Writer` | owned compact `[]byte` value/key | bounded receipt, then background dispatch | `Completion` callback or immediate dispatch error | SDK batch-record cap is `min(pipeline max records, 100)`; byte/timeout controls remain client-specific | Async `WriteMessages(...)` returning nil proves queueing, not delivery; the handler waits on the tracked receipt |
+| `rust-receiver` | `librdkafka` `FutureProducer` | owned compact `Vec<u8>` value/key | bounded receipt, then background dispatch | tracked delivery future or immediate SDK failure | librdkafka batching/retry/queue settings | SDK queue acceptance and receiver admission remain distinct |
+| `python-receiver` | `aiokafka` `AIOKafkaProducer` | owned compact `bytes` value/key | bounded receipt, then background dispatch | tracked `send`/delivery-future outcome | aiokafka batch/linger/backoff settings | No equivalent fixed retry-count control |
+| `node-receiver` | KafkaJS producer | owned compact `Buffer` value/key | bounded receipt, then background dispatch | tracked KafkaJS `send()` promise | No equivalent shared linger/batch-size control | Promise rejection is tracked; unsupported linger/batch/pool controls remain explicit |
 
 Read this table before inferring language quality from `confirm` mode. Once Kafka confirmation stays in the request path, you are benchmarking runtime plus Kafka client behavior plus broker interaction, not just HTTP/framework cost.
 
 ## HTTP Execution Model By Lane
 
-These services share the same HTTP contract, but they do not share the same execution model. Some handlers return reactive types, some block the request path directly, some default to multiple OS processes, and some rely on event-loop or thread-pool scheduling inside one process. If you skip this table, you will keep telling yourself fake stories about what `confirm` mode is measuring.
+The receivers use different execution models. Some handlers return reactive types, some block, and others rely on multiple processes, event loops or thread pools. These differences affect the measured request path. The table shows the default topology. Check each receiver’s `*-runtime.json` file for the settings observed during your run.
 
 | lane | HTTP/runtime model | default service topology in this repo | Kafka publish shape in request path | what the request is actually waiting on in `confirm` | why it can behave differently |
 |---|---|---|---|---|---|
-| `python-receiver` | FastAPI + Uvicorn asyncio handler (`async def`) | `uvicorn --workers ${HTTP_SERVER_WORKERS}` means multiple OS processes; each worker runs app startup and creates its own `AIOKafkaProducer` | `await producer.send(...)` to enqueue, then `await delivery_future` | asyncio task suspension until `aiokafka` delivery future resolves | `HTTP_SERVER_WORKERS=2` is effectively two Python processes and two producer instances, not two threads in one process |
-| `node-receiver` | Fastify async handler on the Node event loop | `HTTP_SERVER_WORKERS>1` uses Node cluster, so each worker is a separate OS process with its own KafkaJS producer | `await producer.send(...)` in `confirm`; in `enqueue` it fires the promise and returns before completion | event-loop task waits on KafkaJS `send()` promise | confirm mode also forces `maxInFlightRequests=1`, so the event-loop model is only part of the story |
-| `rust-receiver` | Actix Web async handler on Tokio | one process with `HttpServer::workers(HTTP_SERVER_WORKERS)` Actix worker threads; shared `FutureProducer` pool inside process | `producer.send(...).await` in `confirm`; `send_result(...)` in `enqueue` | async task waits on librdkafka delivery future and any local queue-timeout wait | this is async, but it is still one process with shared producer state unless you explicitly scale replicas or producer pool size |
-| `go-receiver` | Gin handler written in straightforward blocking style | one process, `GOMAXPROCS` limits scheduler parallelism; no separate worker-process model | handler calls `KafkaWriter.WriteMessages(...)` directly | the handler itself blocks until `kafka-go` returns from `WriteMessages(...)` | same contract does not mean same async shape; this lane currently pays Kafka wait directly on the handler path |
-| `quarkus-receiver`, `quarkus-receiver-native` | RESTEasy Reactive endpoint returning `Uni<Response>` | one process with Quarkus I/O/event-loop parallelism controlled by `QUARKUS_HTTP_IO_THREADS`; configurable application-scoped Java producer pool | selected producer `send(record, callback)` bridged into `CompletionStage`, then into `Uni` | reactive pipeline waits for Java producer callback completion | reactive HTTP does not eliminate Kafka wait; it just changes how that waiting is represented and scheduled |
-| `spring-receiver` | Spring WebFlux controller returning `Mono<ResponseEntity<?>>` | one process; `HTTP_SERVER_WORKERS` maps to Reactor Netty `ioWorkerCount`; configurable singleton-managed Java producer pool | selected producer `send(record, callback)` bridged into `Mono.create(...)` | Reactor chain waits for Java producer callback completion | this is non-blocking at the HTTP layer, but producer completion still decides request latency |
-| `spring-virtual-receiver` | Spring MVC controller on virtual threads | one process; virtual threads enabled, so this lane relies on container CPU budget rather than an explicit server worker-count knob; configurable Java producer pool | controller calls publisher and `join()`s the returned `CompletableFuture` in `confirm` | the virtual-thread request blocks waiting for producer completion | virtual threads make blocking cheaper than platform threads, but they do not make the Kafka confirm wait disappear |
+| `python-receiver` | FastAPI/Uvicorn asyncio | supervisor plus configured worker processes; producer per Kafka worker | synchronous owned receipt; background async dispatcher | async wait on pipeline receipt's client outcome | Worker processes multiply producer instances |
+| `node-receiver` | Fastify/Node event loop | configured cluster workers; producer per Kafka worker | synchronous owned receipt; background async dispatcher | event-loop wait on pipeline receipt's client outcome | Process count and client concurrency both affect the path |
+| `rust-receiver` | Actix/Tokio async | configured Actix workers; shared producer pool | owned receipt; background dispatch | async wait on pipeline receipt's client outcome | Worker threads share process/producer state |
+| `go-receiver` | Gin/goroutines | one process; `GOMAXPROCS` scheduler parallelism | owned receipt; background dispatch | handler wait on pipeline receipt's client outcome | Scheduler limit does not imply a total thread count |
+| `quarkus-receiver`, `quarkus-receiver-native` | RESTEasy Reactive `Uni<Response>` | configured I/O parallelism; application producer pool | owned receipt/future bridged into `Uni` | reactive wait on pipeline receipt's client outcome | JVM/native runtime costs differ |
+| `spring-receiver` | WebFlux `Mono<ResponseEntity<?>>` | configured Netty I/O workers; application producer pool | owned receipt/future bridged into Reactor | Reactor wait on pipeline receipt's client outcome | Reactive waiting does not remove Kafka completion cost |
+| `spring-virtual-receiver` | MVC/virtual threads | virtual request threads; application producer pool | owned receipt/future | joined pipeline receipt's client outcome | No equivalent explicit server worker-count control |
 
 The practical takeaway is simple:
 
@@ -274,7 +403,13 @@ The default local resource budget is:
 - receiver: `2.0` CPUs and `768m`
 - Kafka: `2.0` CPUs and `1g`
 
-Run fire-and-forget ingress mode explicitly:
+Measure asynchronous admission with standard leader acknowledgements.
+
+```bash
+BENCHMARK_DELIVERY_MODE=enqueue scripts/run-benchmark-matrix.sh
+```
+
+Use the custom preset for fire-and-forget ingress.
 
 ```bash
 BENCHMARK_PRESET=custom BENCHMARK_DELIVERY_MODE=enqueue BENCHMARK_KAFKA_ACKS=0 scripts/run-benchmark-matrix.sh
@@ -283,7 +418,7 @@ BENCHMARK_PRESET=custom BENCHMARK_DELIVERY_MODE=enqueue BENCHMARK_KAFKA_ACKS=0 s
 Run HTTP-only mode explicitly:
 
 ```bash
-BENCHMARK_PRESET=custom BENCHMARK_DELIVERY_MODE=http-only scripts/run-benchmark-matrix.sh
+BENCHMARK_DELIVERY_MODE=http-only scripts/run-benchmark-matrix.sh
 ```
 
 Run a single target manually with k6:
@@ -310,7 +445,13 @@ back to the committed `site-data.json` snapshot when available; use
 pre-metadata published result without that fallback. Do not use
 `BENCHMARK_SITE_ALLOW_DIRTY_PUBLISH=1` for legacy unknown metadata.
 
-The collated summary includes raw throughput plus normalized views such as:
+### Measurement boundaries
+
+Use a local Docker Unix socket. The runner waits for each worker to settle after warm-up and each k6 window. It reconciles HTTP 200 counts against new admissions and successful client completions for Kafka modes, then checks the final drain. HTTP-only has zero Kafka admissions. The per-window counts in `runs.csv` exclude warm-up.
+
+For `cpu_method=counter-through-settlement`, each window uses the change in Docker CPU time from just before k6 until receiver work settles. Efficiency divides HTTP requests by the receiver and broker CPU seconds combined, excluding the load generator. CLI samples supply memory and peak CPU diagnostics. Historical runs used sampled CPU percentages. Compare only like methods.
+
+The collated summary includes raw throughput and normalized views.
 
 - `req/s / receiver CPU limit`
 - `req/s / receiver GiB limit`

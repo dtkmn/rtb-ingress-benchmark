@@ -1,5 +1,7 @@
 # Quick Start Guide - Kafka KRaft Edition
 
+To run the standard benchmark, skip directly to [Performance Testing](#performance-testing). The manual stack below is optional.
+
 ## Prerequisites
 - Docker Engine 28+ with Docker Compose v2.17+ or a compatible Docker Desktop
 - 8GB+ RAM available
@@ -104,63 +106,67 @@ Sign in as `admin`. Supply the secret when creating or recreating Grafana, inclu
 
 ## Performance Testing
 
-For the matrix, start in the repository root with Git, Bash, Python 3.10+, curl, k6, Docker Compose and Node.js 24–26 with npm. Install the locked packages on the host for the Kafka checker. A fresh conformance check covers all delivery modes, including when timing HTTP only.
+Use a clean Git checkout on a quiet host. On AWS, one isolated Linux EC2 instance runs Docker, Kafka, the receivers and k6. Keep the benchmark ports private. The standard run needs outbound access for package downloads and image builds. It uses the local Kafka broker and leaves the sinker, PostgreSQL and monitoring off.
+
+Install Docker Engine 28+, Docker Compose v2.17+ with BuildKit and Buildx, Bash, Git, Python 3.10+, curl, k6 and Node.js 24–26 with npm. Use the host's native CPU architecture. Keep loopback ports `9092`, `8070`–`8073` and `8075`–`8077` free. If you started the example stack above, [stop it](#clean-up) first.
+
+For CPU measurements, select a Docker context with a local Unix socket and use curl with Unix socket support.
+
+### 1. Validate the setup
+
+Run these commands in the repository root. The Kafka checker uses the Node receiver's locked packages even when measuring another receiver. Validation checks inputs and renders Compose without starting services or generating traffic.
 
 ```bash
 npm ci --prefix services/node-receiver --ignore-scripts --no-audit --no-fund
 BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
 ```
 
-Validation runs without starting containers or generating load.
+### 2. Check one receiver
 
-To try k6 manually, leave the Quarkus receiver from step 3 running on port 8070.
+Use a fresh Compose project for each run to keep Kafka data separate. Run one matrix at a time because projects share local image tags and host ports. This short Go run exercises the pipeline at low traffic.
 
 ```bash
-BASE_URL=http://127.0.0.1:8070 VUS=100 DURATION=30s k6 run k6/load-test.js
+COMPOSE_PROJECT_NAME=rtbsmoke BENCHMARK_SERVICES=go-receiver \
+  WARMUP_DURATION=2s DURATION=6s RATE=2 VUS=2 REPEATS=1 \
+  scripts/run-benchmark-matrix.sh
 ```
 
-For the benchmark matrix, stop the example stack first with `docker compose --profile '*' down`. Use a dedicated Compose project. The matrix starts and stops the selected services.
+Check that the run finishes and writes `results/<timestamp>/summary.md`. If you set `OUT_DIR`, choose a fresh directory for each run. Keep the full results directory private because it includes host details and container configurations.
 
-Leave these loopback ports free for the default run. The matrix starts Kafka on `9092`, then runs Quarkus JVM (`8070`), Quarkus native (`8071`), Go (`8072`), Rust (`8073`), Python (`8075`), Spring WebFlux (`8076`) and Node.js (`8077`) in sequence. To try one receiver, run `BENCHMARK_SERVICES=go-receiver scripts/run-benchmark-matrix.sh`.
+### 3. Run the standard benchmark
 
-Choose one of the following commands for a full run. The `custom` examples also run Spring virtual threads on port `8078`.
+Choose one command per run. The runner builds local images and checks all three modes before timing the selected one. Even an `http-only` run needs Kafka for these checks.
 
 ```bash
-# Run the strict-compatible confirm matrix
-scripts/run-benchmark-matrix.sh
+# confirm (default) waits for the Kafka leader to acknowledge the record
+COMPOSE_PROJECT_NAME=rtbconfirm scripts/run-benchmark-matrix.sh
 
-# Fire-and-forget mode must be explicit
-BENCHMARK_PRESET=custom BENCHMARK_DELIVERY_MODE=enqueue BENCHMARK_KAFKA_ACKS=0 scripts/run-benchmark-matrix.sh
+# enqueue returns HTTP 200 on local admission without waiting for Kafka
+COMPOSE_PROJECT_NAME=rtbenqueue BENCHMARK_DELIVERY_MODE=enqueue scripts/run-benchmark-matrix.sh
 
-# HTTP-only mode isolates framework and JSON cost from Kafka
-BENCHMARK_PRESET=custom BENCHMARK_DELIVERY_MODE=http-only scripts/run-benchmark-matrix.sh
-
-# Tighten the local benchmark budget explicitly
-BENCHMARK_RECEIVER_CPUS=1.5 BENCHMARK_RECEIVER_MEMORY=512m scripts/run-benchmark-matrix.sh
+# http-only validates and filters requests without using Kafka during timing
+COMPOSE_PROJECT_NAME=rtbhttp BENCHMARK_DELIVERY_MODE=http-only scripts/run-benchmark-matrix.sh
 ```
 
-`results/<timestamp>/summary.md` now includes normalized metrics in addition to raw throughput so you can compare both winner-by-throughput and winner-by-efficiency. When a compatible opposite-mode run exists, the collator also adds a matched mode-delta section and writes `mode-comparison.csv`.
+All three commands default to `BENCHMARK_PRESET=strict-1`. They run Quarkus JVM, Quarkus native, Go, Rust, Python, Spring WebFlux and Node.js in sequence with one HTTP lane and no filtered traffic. Each receiver gets a 10-second warmup followed by three 30-second runs with 100 virtual users.
 
-The matrix defaults to `BENCHMARK_PRESET=strict-1`: one HTTP lane where the runtime exposes it, one logical producer lane, one Kafka partition on the isolated `bids-strict-1` topic, no filtered traffic, and `BENCHMARK_KAFKA_RETRIES=0` so Python/Rust `confirm` results do not compare different retry semantics. The strict default service set excludes `spring-virtual-receiver`; explicitly adding that lane under the strict preset fails fast.
+Both Kafka modes use one producer lane, one partition and `acks=1`. For the older eight-receiver setup with `enqueue` at `acks=0`, see [custom settings](README.md#other-delivery-modes-and-resource-settings). That setup also needs port `8078` for Spring virtual threads.
 
-For a resource-envelope experiment, opt in explicitly:
+The default load has no rate cap and can saturate a receiver. If k6 stops early, check the receiver logs before cleanup, for example with `docker compose -p rtbenqueue logs node-receiver`. A `record_capacity` rejection means the receiver filled its queue and refused the request before admission. Discard the incomplete comparison.
 
-```bash
-BENCHMARK_PRESET=custom \
-BENCHMARK_FAIRNESS_PROFILE=fixed-envelope \
-BENCHMARK_ENFORCE_PYTHON_RUST_CONFIRM_PARITY=0 \
-scripts/run-benchmark-matrix.sh
-```
+For a lighter check, prefix each command with `RATE=100` to schedule 100 requests per second. Use the same rate for every receiver and mode. Check the warmup JSON and measured runs for dropped iterations.
 
-`HTTP_SERVER_WORKERS` is a runtime concurrency knob, not a universal CPU-thread setting. Python and Node use worker processes, Rust uses worker threads, and the actual CPU cap still comes from `BENCHMARK_RECEIVER_CPUS`.
+### 4. Check results and clean up
 
-For Kafka-in-the-path runs, keep the producer knobs explicit too:
+Check all 21 measured runs in `runs.csv` before interpreting `summary.md`. Review failed requests, filtered responses, dropped iterations, latency tails and whether k6 had headroom. In Kafka modes, compare accepted HTTP responses with local admissions and Kafka client completions. See [how to read the results](README.md#read-the-results) for CPU measurement details. Treat missing counters as unknown. If required evidence is missing, fix the cause and repeat in a fresh directory.
+
+The runner stops its services. Remove the stopped containers and networks for the projects you ran. These commands preserve named volumes. Choose new project names for subsequent runs and use those names for cleanup.
 
 ```bash
-BENCHMARK_KAFKA_LINGER_MS=10 \
-BENCHMARK_KAFKA_BATCH_BYTES=131072 \
-BENCHMARK_KAFKA_REQUEST_TIMEOUT_MS=5000 \
-scripts/run-benchmark-matrix.sh
+docker compose -p rtbsmoke --profile '*' down
+docker compose -p rtbconfirm --profile '*' down
+docker compose -p rtbenqueue --profile '*' down
+docker compose -p rtbhttp --profile '*' down
 ```
 
 ## Troubleshooting
@@ -212,12 +218,3 @@ Once docker-compose works:
 1. Deploy to Kubernetes: See [KUBERNETES.md](helm/KUBERNETES.md)
 2. Set up GitOps: See [argocd/README.md](argocd/README.md)
 3. Performance tuning: Adjust replicas in Helm values.yaml
-
-## KRaft Benefits
-
-Compared to the old ZooKeeper setup:
-- ✅ One less container (Kafka only, no ZooKeeper)
-- ✅ 50% less memory (512MB-1GB vs 2-4GB)
-- ✅ 30% faster startup
-- ✅ Simpler architecture
-- ✅ Future-proof (ZooKeeper deprecated in Kafka 3.5+)

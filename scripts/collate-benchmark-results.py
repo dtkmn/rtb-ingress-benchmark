@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 from datetime import datetime
 import json
+import math
 import re
 import statistics
 import sys
@@ -17,13 +18,16 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 DIR_TIMESTAMP_RE = re.compile(r"^(?P<stamp>\d{8}-\d{6})$")
 PRIMARY_RESULT_KEY = "http_reqs_per_stack_cpu_avg_core_avg"
 RAW_THROUGHPUT_KEY = "http_reqs_rate_avg"
+DATA_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, OverflowError)
 MODE_COMPARISON_META_KEYS = (
+    "cpu_method",
     "git_sha",
     "git_dirty",
     "uname",
     "quarkus_platform_version",
     "quarkus_receiver_platform_version",
     "services",
+    "repeats",
     "benchmark_preset",
     "fairness_profile",
     "python_rust_confirm_parity_enforced",
@@ -93,7 +97,10 @@ def rate_metric_value(metrics: dict, name: str, default: float = 0.0) -> float:
 
 
 def parse_percent(raw: str) -> float:
-    return float(raw.strip().rstrip("%") or 0.0)
+    value = float(raw.strip().removesuffix("%"))
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"Invalid CPU percentage: {raw!r}")
+    return value
 
 
 def parse_bytes(raw: str) -> float:
@@ -228,15 +235,10 @@ def summarize_stats(stats_path: Path) -> dict[str, float]:
     index = 0
 
     while index < len(cleaned):
-        next_object = cleaned.find("{", index)
-        if next_object == -1:
-            break
-        try:
-            record, index = decoder.raw_decode(cleaned, next_object)
-        except json.JSONDecodeError:
-            index = next_object + 1
+        if cleaned[index].isspace():
+            index += 1
             continue
-
+        record, index = decoder.raw_decode(cleaned, index)
         cpu_values.append(parse_percent(record["CPUPerc"]))
         mem_usage, mem_limit = parse_mem_usage(record["MemUsage"])
         mem_values.append(mem_usage)
@@ -256,72 +258,85 @@ def summarize_stats(stats_path: Path) -> dict[str, float]:
     }
 
 
-def add_derived_metrics(row: dict[str, float | int | str]) -> None:
-    reqs = float(row.get("http_reqs_rate", 0.0))
+def cpu_window(prefix: Path, container_id: str) -> dict[str, float]:
+    """Measure CPU consumed between the pre-load and settled Docker reads."""
+    def counter(edge):
+        sample = json.loads(Path(f"{prefix}-{edge}.json").read_text())
+        # Docker reports up to nine fractional digits. Python 3.10 expects six.
+        stamp = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), sample["read"])
+        timestamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        ns = sample["cpu_stats"]["cpu_usage"]["total_usage"]
+        if (sample["id"] != container_id or timestamp.tzinfo is None
+                or type(ns) is not int or ns < 0):
+            raise ValueError(f"Invalid CPU counter or container identity at {edge}")
+        return timestamp, ns
 
-    receiver_cpu_avg_pct = float(row.get("receiver_cpu_avg_pct", 0.0))
-    receiver_cpu_max_pct = float(row.get("receiver_cpu_max_pct", 0.0))
-    kafka_cpu_avg_pct = float(row.get("kafka_cpu_avg_pct", 0.0))
-    kafka_cpu_max_pct = float(row.get("kafka_cpu_max_pct", 0.0))
+    start, before = counter("start")
+    end, after = counter("end")
+    elapsed = (end - start).total_seconds()
+    if elapsed <= 0 or after < before:
+        raise ValueError("Stale or reset Docker CPU counters")
+    seconds = (after - before) / 1e9
+    return {"cpu_seconds": seconds, "cpu_window_seconds": elapsed, "cpu_avg_pct": 100 * seconds / elapsed}
 
-    receiver_cpu_avg_cores = receiver_cpu_avg_pct / 100 if receiver_cpu_avg_pct else 0.0
-    receiver_cpu_max_cores = receiver_cpu_max_pct / 100 if receiver_cpu_max_pct else 0.0
-    kafka_cpu_avg_cores = kafka_cpu_avg_pct / 100 if kafka_cpu_avg_pct else 0.0
-    kafka_cpu_max_cores = kafka_cpu_max_pct / 100 if kafka_cpu_max_pct else 0.0
 
-    if receiver_cpu_avg_cores:
-        row["receiver_cpu_avg_cores"] = receiver_cpu_avg_cores
-    if receiver_cpu_max_cores:
-        row["receiver_cpu_max_cores"] = receiver_cpu_max_cores
-    if kafka_cpu_avg_cores:
-        row["kafka_cpu_avg_cores"] = kafka_cpu_avg_cores
-    if kafka_cpu_max_cores:
-        row["kafka_cpu_max_cores"] = kafka_cpu_max_cores
+def settled_counts(directory: Path, service: str, run: int) -> dict:
+    """Read one settled observation per process. Shared registries omit the PID."""
+    states = json.loads((directory / f"{service}-run-{run:02d}-settled.json").read_text())
+    runtime = json.loads((directory / f"{service}-runtime.json").read_text())
+    pids = [worker["runtime"]["pid"] for worker in runtime]
+    if len(pids) == 1 and service not in ("python-receiver", "node-receiver"):
+        pids = [None]
+    counts = {}
+    for state in states:
+        pid = state.get("pid")
+        if pid not in pids or pid in counts:
+            raise ValueError(f"{service} unexpected worker in run {run}")
+        accepted = state["admitted"]
+        complete = state["client_succeeded"]
+        if (type(accepted) is not int or type(complete) is not int or accepted < 0 or accepted != complete
+                or state["admission_candidates"] != accepted
+                or any(state[k] != 0 for k in ("client_failed", "abandoned_unknown", "outstanding",
+                                               "admission_rejected", "admission_undecided", "preparation_rejected",
+                                               "preparation_count", "outstanding_bytes"))):
+            raise ValueError(f"{service} failed or unsettled deliveries in run {run}")
+        counts[pid] = accepted  # Equal to client_succeeded at every settled boundary.
+    if not counts or len(counts) != len(pids):
+        raise ValueError(f"{service} missing worker in run {run}")
+    return counts
 
-    stack_cpu_avg_cores = receiver_cpu_avg_cores + kafka_cpu_avg_cores
-    stack_mem_avg_bytes = float(row.get("receiver_mem_avg_bytes", 0.0)) + float(
-        row.get("kafka_mem_avg_bytes", 0.0)
-    )
 
-    if stack_cpu_avg_cores:
-        row["stack_cpu_avg_cores"] = stack_cpu_avg_cores
-    if stack_mem_avg_bytes:
-        row["stack_mem_avg_bytes"] = stack_mem_avg_bytes
+def add_derived_metrics(row: dict[str, float | int | str], components: tuple[str, ...]) -> None:
+    reqs = float(row["http_reqs_rate"])
 
-    for limit_key, target_key in (
-        ("receiver_cpu_limit_cores", "http_reqs_per_receiver_cpu_limit"),
-        ("kafka_cpu_limit_cores", "http_reqs_per_kafka_cpu_limit"),
-    ):
-        ratio = safe_ratio(reqs, float(row.get(limit_key, 0.0)))
+    def throughput_per(key: str, denominator: float) -> None:
+        ratio = safe_ratio(reqs, denominator)
         if ratio is not None:
-            row[target_key] = ratio
+            row[f"http_reqs_per_{key}"] = ratio
 
-    for limit_key, target_key in (
-        ("receiver_mem_limit_bytes", "http_reqs_per_receiver_mem_limit_gib"),
-        ("kafka_mem_limit_bytes", "http_reqs_per_kafka_mem_limit_gib"),
-    ):
-        gib = float(row.get(limit_key, 0.0)) / (1024**3)
-        ratio = safe_ratio(reqs, gib)
-        if ratio is not None:
-            row[target_key] = ratio
+    for component in components:
+        for stat in ("avg", "max"):
+            key = f"{component}_cpu_{stat}"
+            if f"{key}_pct" in row:
+                row[f"{key}_cores"] = float(row[f"{key}_pct"]) / 100
+        throughput_per(f"{component}_cpu_limit", float(row.get(f"{component}_cpu_limit_cores", 0)))
+        throughput_per(f"{component}_mem_limit_gib", float(row.get(f"{component}_mem_limit_bytes", 0)) / 1024**3)
 
-    receiver_cpu_efficiency = safe_ratio(reqs, receiver_cpu_avg_cores)
-    if receiver_cpu_efficiency is not None:
-        row["http_reqs_per_receiver_cpu_avg_core"] = receiver_cpu_efficiency
+    # A measured zero contributes to a total. A missing component leaves it unknown.
+    for metric in ("cpu_avg_cores", "mem_avg_bytes", "cpu_seconds"):
+        keys = [f"{component}_{metric}" for component in components]
+        if all(key in row for key in keys):
+            row[f"stack_{metric}"] = sum(float(row[key]) for key in keys)
 
-    stack_cpu_efficiency = safe_ratio(reqs, stack_cpu_avg_cores)
-    if stack_cpu_efficiency is not None:
-        row["http_reqs_per_stack_cpu_avg_core"] = stack_cpu_efficiency
-
-    receiver_mem_gib = float(row.get("receiver_mem_avg_bytes", 0.0)) / (1024**3)
-    receiver_mem_efficiency = safe_ratio(reqs, receiver_mem_gib)
-    if receiver_mem_efficiency is not None:
-        row["http_reqs_per_receiver_mem_avg_gib"] = receiver_mem_efficiency
-
-    stack_mem_gib = stack_mem_avg_bytes / (1024**3)
-    stack_mem_efficiency = safe_ratio(reqs, stack_mem_gib)
-    if stack_mem_efficiency is not None:
-        row["http_reqs_per_stack_mem_avg_gib"] = stack_mem_efficiency
+    for scope in ("receiver", "stack"):
+        if f"{scope}_cpu_seconds" in row:
+            # k6's rate excludes settlement. Charge the complete counter delta.
+            value = safe_ratio(float(row["http_reqs_count"]), float(row[f"{scope}_cpu_seconds"]))
+            if value is not None:
+                row[f"http_reqs_per_{scope}_cpu_avg_core"] = value
+        else:
+            throughput_per(f"{scope}_cpu_avg_core", float(row.get(f"{scope}_cpu_avg_cores", 0)))
+        throughput_per(f"{scope}_mem_avg_gib", float(row.get(f"{scope}_mem_avg_bytes", 0)) / 1024**3)
 
 
 def add_duration_percentiles(row: dict[str, float | int | str], metrics: dict) -> None:
@@ -333,11 +348,44 @@ def add_duration_percentiles(row: dict[str, float | int | str], metrics: dict) -
             row[f"http_req_duration_{percentile}_ms"] = float(value)
 
 
-def run_metrics(results_dir: Path):
-    for summary_file in sorted(results_dir.glob("*-run-*-summary.json")):
+def check_matrix(files: list[Path], meta: dict[str, str]) -> None:
+    services = meta.get("services", "").split()
+    repeats = meta.get("repeats", "")
+    if not services or not re.fullmatch(r"[1-9][0-9]{0,9}", repeats):
+        raise ValueError("run-meta.txt requires services and positive repeats")
+    mode = meta.get("delivery_mode")
+    if mode and (mode == "http-only") != (kafka_enabled_label(meta) == "false"):
+        raise ValueError("run-meta.txt delivery_mode conflicts with kafka_enabled")
+
+    remaining = {path.name for path in files}
+    for service in services:
+        for run in range(1, int(repeats) + 1):
+            name = f"{service}-run-{run:02d}-summary.json"
+            if name not in remaining:
+                raise ValueError(f"Missing k6 summary: {name}")
+            remaining.remove(name)
+    if remaining:
+        raise ValueError(f"Unexpected k6 summary: {min(remaining)}")
+
+
+def run_metrics(results_dir: Path, matrix: dict[str, str] | None = None):
+    files = sorted(results_dir.glob("*-run-*-summary.json"))
+    if matrix:
+        check_matrix(files, matrix)
+    for summary_file in files:
         match = RUN_FILE_RE.match(summary_file.name)
-        if match:
-            yield match["service"], int(match["run"]), json.loads(summary_file.read_text())["metrics"]
+        if not match:
+            continue
+        try:
+            metrics = json.loads(summary_file.read_text())["metrics"]
+            if matrix:
+                for key in ("count", "rate"):
+                    value = metric_value(metrics, "http_reqs", key, math.nan)
+                    if not math.isfinite(value) or value < 0:
+                        raise ValueError(f"missing or invalid http_reqs.{key}")
+        except DATA_ERRORS as error:
+            raise ValueError(f"Invalid k6 summary {summary_file.name}: {error}") from error
+        yield match["service"], int(match["run"]), metrics
 
 
 def dropped_iterations(metrics: dict) -> int | None:
@@ -346,11 +394,16 @@ def dropped_iterations(metrics: dict) -> int | None:
     return int(count) if count is not None else None
 
 
-def service_run_rows(results_dir: Path) -> list[dict[str, float | int | str]]:
+def service_run_rows(results_dir: Path, meta: dict[str, str] | None = None) -> list[dict[str, float | int | str]]:
     rows: list[dict[str, float | int | str]] = []
-    kafka_limits = inspect_limits(results_dir / "kafka-container-inspect.json")
+    if meta is None:
+        meta = load_meta(results_dir / "run-meta.txt")
+    # Historical offline summaries can lack a matrix declaration.
+    matrix = meta if "services" in meta or "repeats" in meta else None
+    components = ("receiver",) if kafka_enabled_label(meta) == "false" else ("receiver", "kafka")
+    counters = meta.get("cpu_method") == "counter-through-settlement"
 
-    for service, run, metrics in run_metrics(results_dir):
+    for service, run, metrics in run_metrics(results_dir, matrix):
         row: dict[str, float | int | str] = {
             "service": service,
             "run": run,
@@ -371,20 +424,56 @@ def service_run_rows(results_dir: Path) -> list[dict[str, float | int | str]]:
         if (count := dropped_iterations(metrics)) is not None:
             row["dropped_iterations"] = count
 
-        receiver_limits = inspect_limits(results_dir / f"{service}-container-inspect.json")
-        receiver_stats = summarize_stats(results_dir / f"{service}-run-{run:02d}-receiver-stats.ndjson")
-        kafka_stats = summarize_stats(results_dir / f"{service}-run-{run:02d}-kafka-stats.ndjson")
+        if counters:
+            if row["http_reqs_count"] <= 0 or row["http_reqs_rate"] <= 0:
+                raise ValueError(f"{service} run {run} has no measured requests")
+            load_seconds = row["http_reqs_count"] / row["http_reqs_rate"]
+            if meta.get("benchmark_preset") == "strict-1" and row["filtered_responses"] != 0:
+                raise ValueError(f"{service} run {run} filtered requests in the standard workload")
+            before = settled_counts(results_dir, service, run - 1)
+            after = settled_counts(results_dir, service, run)
+            admitted = sum(after.values()) - sum(before.values())
+            expected = row["accepted_responses"] if "kafka" in components else 0
+            if run == 1:
+                warmup = 0
+                if "kafka" in components and meta["warmup_duration"] != "0s":
+                    warm = json.loads((results_dir / f"{service}-warmup.json").read_text())["metrics"]
+                    warmup = metric_value(warm, "accepted_responses", "count")
+                if sum(before.values()) != warmup:
+                    raise ValueError(f"{service} warm-up does not match admissions")
+            if (before.keys() != after.keys() or any(after[p] < before[p] for p in before)
+                    or admitted != expected or row["accepted_responses"] + row["filtered_responses"] != row["http_reqs_count"]):
+                raise ValueError(f"{service} run {run} HTTP and delivery counts disagree")
+            row.update(admitted=admitted, client_succeeded=admitted)
+            if run == int(meta["repeats"]):
+                drain = json.loads((results_dir / f"{service}-drain.json").read_text())
+                if (not drain["passed"] or not drain["aggregate_complete"]
+                        or drain["aggregate"]["client_succeeded"] != sum(after.values())):
+                    raise ValueError(f"{service} final drain differs from the last settled window")
 
-        for key, value in receiver_limits.items():
-            row[f"receiver_{key}"] = value
-        for key, value in kafka_limits.items():
-            row[f"kafka_{key}"] = value
-        for key, value in receiver_stats.items():
-            row[f"receiver_{key}"] = value
-        for key, value in kafka_stats.items():
-            row[f"kafka_{key}"] = value
+        for component in components:
+            target = service if component == "receiver" else "kafka"
+            limits = inspect_limits(results_dir / f"{target}-container-inspect.json")
+            path = results_dir / f"{service}-run-{run:02d}-{component}-stats.ndjson"
+            try:
+                stats = summarize_stats(path)
+                if matrix and not stats:
+                    raise ValueError("no Docker samples")
+                if counters:
+                    inspection = json.loads((results_dir / f"{target}-container-inspect.json").read_text())[0]
+                    stats.update(cpu_window(results_dir / f"{service}-run-{run:02d}-{component}", inspection["Id"]))
+                    if stats["cpu_window_seconds"] + 0.001 < load_seconds:
+                        raise ValueError("CPU counters do not cover the k6 request window")
+            except DATA_ERRORS as error:
+                raise ValueError(f"Invalid or missing telemetry {path.name}: {error}") from error
+            for key, value in (limits | stats).items():
+                row[f"{component}_{key}"] = value
 
-        add_derived_metrics(row)
+        add_derived_metrics(row, components)
+        if matrix and "http_reqs_per_stack_cpu_avg_core" not in row:
+            raise ValueError(f"No positive stack CPU measurement for {service} run {run:02d}. "
+                             f"Check {service}-run-{run:02d}-receiver-stats.ndjson"
+                             + (" and Kafka samples" if "kafka" in components else ""))
         rows.append(row)
 
     return rows
@@ -422,8 +511,17 @@ def aggregate_rows(rows: list[dict[str, float | int | str]]) -> list[dict[str, f
     return aggregates
 
 
-def load_summary_rows(results_dir: Path) -> list[dict[str, float | int | str]]:
+def load_summary_rows(results_dir: Path, meta: dict[str, str]) -> list[dict[str, float | int | str]]:
     summary_path = results_dir / "summary.json"
+    if "services" in meta or "repeats" in meta:
+        # Timed files may predate a failed drain. Require a completed report
+        # and check the original samples before using a saved ranking.
+        payload = json.loads(summary_path.read_text())
+        expected = sorted((name, int(meta["repeats"])) for name in meta["services"].split())
+        saved = sorted((row["service"], row["runs"]) for row in payload["summary"])
+        if payload.get("meta") != meta or saved != expected:
+            raise ValueError("Saved summary differs from declared matrix")
+        return aggregate_rows(service_run_rows(results_dir, meta))
     if summary_path.exists():
         payload = json.loads(summary_path.read_text())
         summary_rows = payload.get("summary")
@@ -509,12 +607,15 @@ def build_mode_comparison(
         for row in sorted(rows, key=primary_result_sort_key, reverse=True)
     ]
 
-    best_match: tuple[tuple[int, float, str], Path, dict[str, str]] | None = None
+    candidates = []
     for candidate_dir in results_dir.parent.iterdir():
         if candidate_dir == results_dir or not candidate_dir.is_dir():
             continue
 
-        candidate_meta = load_meta(candidate_dir / "run-meta.txt")
+        try:
+            candidate_meta = load_meta(candidate_dir / "run-meta.txt")
+        except (OSError, ValueError):
+            continue
         if not candidate_meta:
             continue
 
@@ -528,17 +629,23 @@ def build_mode_comparison(
         candidate_timestamp = parse_timestamp(candidate_meta.get("timestamp"), candidate_dir.name)
         timestamp_delta = float("inf")
         if current_timestamp is not None and candidate_timestamp is not None:
-            timestamp_delta = abs((candidate_timestamp - current_timestamp).total_seconds())
+            try:
+                timestamp_delta = abs((candidate_timestamp - current_timestamp).total_seconds())
+            except TypeError:  # Cannot compare naive and timezone-aware timestamps.
+                continue
 
-        candidate_key = (priority, timestamp_delta, candidate_dir.name)
-        if best_match is None or candidate_key < best_match[0]:
-            best_match = (candidate_key, candidate_dir, candidate_meta)
+        candidates.append((priority, timestamp_delta, candidate_dir, candidate_meta))
 
-    if best_match is None:
+    for _, _, matched_dir, matched_meta in sorted(candidates):
+        try:
+            matched_rows = load_summary_rows(matched_dir, matched_meta)
+            if matched_rows:
+                break
+        except DATA_ERRORS:
+            continue
+    else:
         return None
 
-    _, matched_dir, matched_meta = best_match
-    matched_rows = load_summary_rows(matched_dir)
     current_by_service = {str(row["service"]): row for row in rows}
     matched_by_service = {str(row["service"]): row for row in matched_rows}
 
@@ -702,6 +809,18 @@ def write_summary_markdown(
                 lines.append(f"- **Warning** k6 dropped iterations for `{row['service']}` in the matched `{mode}` run (max per run = {dropped:.0f}).")
 
     current_mode = meta.get("delivery_mode", "unknown")
+    if meta.get("cpu_method") == "counter-through-settlement":
+        lines.extend([
+            "", "## Work per measurement window", "",
+            "Averages exclude warm-up. CPU seconds cover k6 through receiver settlement for the receiver "
+            "and, where enabled, Kafka. Efficiency divides requests by these CPU seconds.",
+            "Client completions track the configured acknowledgement policy. With acks=0 they do not prove broker receipt.",
+            "", "| Service | HTTP 200 | Admitted | Client completions | Stack CPU seconds |",
+            "|---|---:|---:|---:|---:|",
+        ])
+        for row in sorted_rows:
+            lines.append(f"| {row['service']} | {row['accepted_responses_avg']:.2f} | {row['admitted_avg']:.2f} "
+                         f"| {row['client_succeeded_avg']:.2f} | {row['stack_cpu_seconds_avg']:.3f} |")
     if current_mode == "http-only":
         lines.extend(
             [
@@ -821,8 +940,12 @@ def main() -> int:
         return 1
 
     results_dir = Path(sys.argv[1]).resolve()
-    meta = load_meta(results_dir / "run-meta.txt")
-    rows = service_run_rows(results_dir)
+    try:
+        meta = load_meta(results_dir / "run-meta.txt")
+        rows = service_run_rows(results_dir, meta)
+    except DATA_ERRORS as error:
+        print(f"Cannot rank benchmark results in {results_dir}: {error}", file=sys.stderr)
+        return 1
     aggregates = aggregate_rows(rows)
     mode_comparison = build_mode_comparison(results_dir, meta, aggregates)
 
