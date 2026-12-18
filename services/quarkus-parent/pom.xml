@@ -14,13 +14,13 @@
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
         <quarkus.platform.artifact-id>quarkus-bom</quarkus.platform.artifact-id>
         <quarkus.platform.group-id>io.quarkus.platform</quarkus.platform.group-id>
-        <quarkus.platform.version>4.0.1</quarkus.platform.version>
+        <quarkus.platform.version>4.0.2.1</quarkus.platform.version>
         <!-- Remove the Netty override and native pin once the platform includes quarkusio/quarkus#59217. -->
         <netty-bom.version>4.2.22.Final</netty-bom.version>
         <guava.version>33.8.0-jre</guava.version>
         <opentelemetry-instrumentation.version>2.33.1</opentelemetry-instrumentation.version>
         <lz4-java.version>1.15.0</lz4-java.version>
-        <zstd-jni.version>1.6.0-1</zstd-jni.version>
+        <zstd-jni.version>1.6.0-2</zstd-jni.version>
         <surefire-plugin.version>3.6.1</surefire-plugin.version>
         <skipITs>true</skipITs>
         <kafka.native.build-args/>
@@ -106,7 +106,7 @@
                 </property>
             </activation>
             <properties>
-                <!-- Match Quarkus 4.0.1's native SSL substitutions. -->
+                <!-- Match the platform's native SSL substitutions. -->
                 <netty-bom.version>4.2.20.Final</netty-bom.version>
                 <quarkus.package.jar.enabled>false</quarkus.package.jar.enabled>
                 <skipITs>false</skipITs>
