@@ -212,6 +212,14 @@ def validate(service, snapshots, inspect, cpus, memory, fairness_profile, cpuset
                 wanted = number(env.get(env_name, fallback), key == 'acks')
                 require(number(setting.get('requested'), key == 'acks') == wanted,
                         f'{label}: {key} requested metadata differs from environment')
+                if mode != 'http-only' and key == 'linger_ms' and wanted == 0:
+                    if service == 'go-receiver':
+                        require(status == 'unsupported', f'{label}: Go must disclose the 1ns approximation')
+                    elif service == 'node-receiver':
+                        require(status == 'unsupported' and setting.get('applied') is None
+                                and setting.get('effective') is None, f'{label}: KafkaJS cannot set zero linger')
+                    elif service.startswith(('quarkus-', 'spring-')):
+                        require(setting.get('effective') is not None, f'{label}: missing zero linger SDK readback')
                 if mode == 'http-only':
                     require(status == 'not_applicable', f'{label}: HTTP-only must not claim applied producer {key}')
                     require(setting.get('applied') is None and setting.get('effective') is None,

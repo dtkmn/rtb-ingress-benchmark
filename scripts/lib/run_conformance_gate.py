@@ -36,7 +36,8 @@ SERVICES = ('quarkus-receiver', 'quarkus-receiver-native', 'go-receiver', 'rust-
 MODES = ('http-only', 'confirm', 'enqueue')
 SOURCE_LABEL = 'io.rtb.conformance.source-sha256'
 GATE_FILES = ('scripts/lib/run_conformance_gate.py', 'scripts/lib/benchmark_inputs.py', 'scripts/lib/validate_receiver_faults.py',
-              'scripts/run-benchmark-matrix.sh',
+              'scripts/run-benchmark-matrix.sh', 'scripts/create-kafka-topics.sh',
+              'docker-compose.yml', 'docker-compose.benchmark.yml',
               'scripts/lib/validate_receiver_parity.py', 'scripts/lib/validate_receiver_runtime.py',
               'scripts/lib/capture_receiver_runtime.py', 'scripts/lib/validate_receiver_drain.py',
               'scripts/lib/read-kafka-records.mjs', 'tests/conformance/corpus.json',
@@ -694,8 +695,7 @@ def main():
         profile_acks('enqueue')
     except ValueError as error:
         parser.error(str(error))
-    for name in (*GATE_FILES, 'scripts/create-kafka-topics.sh', 'docker-compose.yml',
-                 'scripts/collate-benchmark-results.py', 'k6/load-test.js'):
+    for name in (*GATE_FILES, 'scripts/collate-benchmark-results.py', 'k6/load-test.js'):
         if not (ROOT / name).is_file():
             parser.error(f'Missing benchmark input: {name}')
     if args.verify_report:

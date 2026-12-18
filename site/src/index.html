@@ -4,100 +4,120 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>RTB Ingress Benchmark</title>
-    <meta
-      name="description"
-      content="Mode-specific backend benchmark rankings for an RTB-style ingress workload."
-    />
-    <link rel="icon" href="assets/brand/rtb-ingress-icon.svg" type="image/svg+xml" />
-    <meta property="og:title" content="RTB Ingress Benchmark" />
-    <meta
-      property="og:description"
-      content="Mode-specific backend benchmark rankings for an RTB-style ingress workload."
-    />
-    <meta property="og:type" content="website" />
-    <meta property="og:image" content="assets/brand/rtb-ingress-social-preview.png" />
-    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="description" content="Compare peak latency, recovery and CPU efficiency across seven receivers during a 50% traffic surge on AWS." />
+    <link rel="icon" href="assets/brand/rtb-ingress-icon.svg?v=2" type="image/svg+xml" sizes="any" />
     <link rel="stylesheet" href="assets/styles.css" />
+    <meta property="og:title" content="RTB Ingress Benchmark" />
+    <meta property="og:description" content="Compare peak latency, recovery and CPU efficiency across seven receivers during a 50% traffic surge on AWS." />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://danieltse.org/rtb-ingress-benchmark/" />
+    <meta property="og:image" content="https://danieltse.org/rtb-ingress-benchmark/assets/brand/rtb-ingress-social-preview.png?v=2" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta property="og:image:alt" content="RTB Ingress Benchmark. Each of seven receivers gets the same 90-second schedule. The target rises from 3,000 to 4,500 requests per second and returns to 3,000." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content="https://danieltse.org/rtb-ingress-benchmark/assets/brand/rtb-ingress-social-preview.png?v=2" />
+    <meta name="twitter:image:alt" content="RTB Ingress Benchmark. Each of seven receivers gets the same 90-second schedule. The target rises from 3,000 to 4,500 requests per second and returns to 3,000." />
   </head>
-  <body data-page="dashboard" data-data-path="data/site-data.json">
-    <header class="site-header">
-      <div class="brand-block">
-        <a class="brand-lockup" href="./" aria-label="RTB Ingress Benchmark dashboard">
-          <img src="assets/brand/rtb-ingress-icon.svg" alt="" />
-          <span>RTB Ingress Benchmark</span>
+  <body data-page="dashboard">
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <div class="wrap masthead">
+        <a class="brand" href="index.html">
+          <img src="assets/brand/rtb-ingress-icon.svg" width="32" height="32" alt="" />
+          RTB Ingress Benchmark
         </a>
-        <h1>Runtime rankings with Kafka in the blast radius</h1>
-        <p class="lede">
-          Latest verified rankings by benchmark mode. Fast to scan, harder to misread.
-        </p>
+        <nav aria-label="Primary">
+          <a href="index.html" aria-current="page">Dashboard</a>
+          <a href="history/index.html">History</a>
+          <a href="methodology/index.html">Methodology</a>
+        </nav>
+        <a class="github external" href="https://github.com/dtkmn/rtb-ingress-benchmark">GitHub</a>
       </div>
-      <nav class="top-nav">
-        <a href="./">Dashboard</a>
-        <a href="history/">History</a>
-        <a href="methodology/">Methodology</a>
-        <a href="https://github.com/dtkmn/rtb-ingress-benchmark">Repo</a>
-      </nav>
     </header>
 
-    <main class="page-shell">
-      <section class="panel context-panel" id="context-panel"></section>
-
-      <section class="panel toolbar-panel">
-        <div class="mode-tabs" id="mode-tabs"></div>
-        <div class="toolbar-row">
-          <label class="field-group">
-            <span>Snapshot</span>
-            <select id="snapshot-select"></select>
-          </label>
-        </div>
-      </section>
-
-      <section class="metric-grid" id="metric-cards"></section>
-
-      <section class="content-grid">
-        <div class="panel">
-          <div class="section-head">
-            <div>
-              <p class="eyebrow">Ranking Table</p>
-              <h2>Latest ranking for the selected mode</h2>
-            </div>
-            <div class="sort-controls" id="sort-controls"></div>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table" id="ranking-table">
-              <thead>
-                <tr>
-                  <th>Rank</th>
-                  <th>Service</th>
-                  <th>req/s</th>
-                  <th>p95</th>
-                  <th id="ranking-primary-metric">Primary metric</th>
-                  <th>Mem avg</th>
-                  <th>CPU avg</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
+    <main class="wrap" id="main">
+      <section class="hero" aria-labelledby="traffic-surge">
+        <div>
+          <h1 id="traffic-surge">Traffic surge benchmark</h1>
+          <p>Compare latency and recovery across seven receivers during a 50% traffic surge in Kafka confirm mode.</p>
+          <div class="actions">
+            <a class="button external" href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/docs/AWS_LEVEL4.md">Run on AWS</a>
+            <a class="forward" href="methodology/index.html">View methodology</a>
           </div>
         </div>
-
-        <aside class="panel side-panel">
-          <div class="section-head">
-            <div>
-              <p class="eyebrow">Interpretation</p>
-              <h2>What this mode tells you</h2>
-            </div>
+        <figure class="schedule" aria-label="Scheduled load over 90 seconds. Hold 3,000 requests per second for 45 seconds, ramp up for 5, hold 4,500 for 10, ramp down for 5 and recover at 3,000 for 25.">
+          <figcaption>Scheduled load (req/s)</figcaption>
+          <div class="plot" aria-hidden="true">
+            <svg viewBox="0 0 900 500" preserveAspectRatio="none">
+              <defs>
+                <linearGradient id="fade" x2="0" y2="1">
+                  <stop stop-color="currentColor" stop-opacity=".38" />
+                  <stop offset="1" stop-color="currentColor" stop-opacity=".03" />
+                </linearGradient>
+                <pattern id="hatch" patternUnits="userSpaceOnUse" width="10" height="16">
+                  <path d="M-1 17L11 -1" stroke="white" stroke-opacity=".86" stroke-width="1.8"/>
+                </pattern>
+                <path id="area" d="M0 200H450L500 50H600L650 200H900V500H0Z"/>
+              </defs>
+              <use href="#area" fill="url(#fade)"/>
+              <use href="#area" fill="url(#hatch)"/>
+              <path d="M0 200H450L500 50H600L650 200H900" stroke="currentColor" stroke-width="3.5"
+                    vector-effect="non-scaling-stroke" stroke-linejoin="round" fill="none"/>
+            </svg>
+            <div class="y-axis"><span>5,000</span><span>4,500</span><span>4,000</span><span>3,500</span><span>3,000</span><span>2,500</span><span>2,000</span><span>1,500</span><span>1,000</span><span>500</span><span>0</span></div>
+            <div class="x-axis"><span>0 s</span><span>10 s</span><span>20 s</span><span>30 s</span><span>40 s</span><span>50 s</span><span>60 s</span><span>70 s</span><span>80 s</span><span>90 s</span></div>
+            <b class="baseline">Baseline</b><b class="peak">4,500 req/s</b><b class="surge">Surge</b><b class="recovery">Recovery</b>
+            <i style="left:0%"></i><i style="left:50%"></i><i class="high" style="left:55.556%"></i><i class="high" style="left:66.667%"></i><i style="left:72.222%"></i><i style="left:100%"></i>
           </div>
-          <ul class="notes-list" id="interpretation-list"></ul>
-          <div class="mini-meta" id="snapshot-meta"></div>
-        </aside>
+        </figure>
       </section>
 
-      <section class="panel" id="delta-panel"></section>
-
-      <section class="panel" id="recent-panel"></section>
+      <section id="rankings" aria-labelledby="ranking-title">
+        <div class="heading">
+          <h2 id="ranking-title">AWS results</h2>
+          <div class="actions">
+            <time id="run-date"></time>
+            <a class="forward" href="history/index.html">View history</a>
+          </div>
+        </div>
+        <p id="status" role="status">Loading the AWS results…</p>
+        <noscript>Enable JavaScript to compare the AWS results.</noscript>
+        <div id="results" hidden>
+          <div class="tools">
+            <p>Three-run medians. Lower latency is better.</p>
+            <span id="outcomes"></span>
+          </div>
+          <label class="mobile-sort">Rank by <select id="metric-select"></select></label>
+          <table id="ranking-table" aria-label="AWS surge results by receiver">
+            <thead>
+              <tr>
+                <th scope="col" aria-label="Rank">#</th>
+                <th scope="col">Receiver</th>
+                <th scope="col"><button data-sort="peak">Peak p99</button></th>
+                <th scope="col"><button data-sort="before">Before p99</button></th>
+                <th scope="col"><button data-sort="p95">Peak p95</button></th>
+                <th scope="col"><button data-sort="recovery">Recovery p99</button></th>
+                <th scope="col"><button data-sort="final">Final p99</button></th>
+                <th scope="col"><button data-sort="efficiency">Req/CPU s</button></th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+          <p class="reading">Peak p99 shows the median and range across three runs per receiver. Higher requests per CPU second means greater efficiency.</p>
+          <details id="snapshot-details">
+            <summary>How the AWS results were measured</summary>
+            <div id="metadata"></div>
+          </details>
+        </div>
+      </section>
     </main>
 
-    <script type="module" src="assets/app.js"></script>
+    <footer class="wrap">
+      <strong>RTB Ingress Benchmark</strong>
+      <a class="external" href="https://github.com/dtkmn/rtb-ingress-benchmark">GitHub</a>
+    </footer>
+    <script src="assets/app.js" defer></script>
   </body>
 </html>

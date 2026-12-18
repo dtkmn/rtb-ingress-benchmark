@@ -1,0 +1,7 @@
+# The matrix waits for both topics and checks the Kafka protocol outside k6.
+# Keep the recurring liveness probe free of Kafka CLI JVMs during traffic.
+services:
+  kafka:
+    command: ["/etc/confluent/docker/run"]
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9092"]

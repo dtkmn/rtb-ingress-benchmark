@@ -211,6 +211,8 @@ The load harness supports:
 - `BASE_URL`
 - `REPEATS`
 - `BUILD_IMAGES`
+- `BENCHMARK_WORKLOAD=standard|level4`
+- `TRAFFIC_RATES`, `PREALLOCATED_VUS` and `MAX_VUS` for custom arrival rates
 - `BENCHMARK_PRESET=strict-1|custom`
 - `BENCHMARK_FAIRNESS_PROFILE=strict-1|fixed-envelope|idiomatic`
 - `BENCHMARK_ENFORCE_PYTHON_RUST_CONFIRM_PARITY=0|1`
@@ -367,6 +369,17 @@ The default local Docker stack is still a single-broker Kafka cluster. That make
 End-to-end sinker runs also support:
 
 - `SINKER_DLQ_ENABLED=true|false`
+
+## Traffic surge benchmark
+
+Use the [traffic surge benchmark](../QUICKSTART.md#performance-testing) to compare latency and recovery under the same traffic schedule. The standard throughput tests measure how many requests complete at fixed concurrency.
+
+- Run all seven strict-1 receivers in `confirm` mode with one partition, one producer lane, `acks=1`, no intentional filtering and the default resource budgets. The runner requests 0 ms linger and a batch size of 131,072 bytes. Go uses its 1 ns minimum approximation. KafkaJS lacks both shared controls. Inspect the reported settings for each client.
+- k6 uses 400 preallocated virtual users with no growth. Each 90-second window holds 3,000 requests/s for 45 seconds, ramps up for 5 seconds, holds 4,500/s for 10 seconds, ramps down for 5 seconds and holds 3,000/s for 25 seconds. This schedules 292,500 arrivals across the [eleven phases](../README.md#variable-traffic-and-recovery).
+- First calibrate against a temporary counting responder on the receiver host with one warm-up and one measurement. Use loopback locally or the same private network path as receiver traffic on [two AWS instances](AWS_LEVEL4.md). Verify independent request counts and require each phase within 1% of its planned volume.
+- Warm each receiver twice for 10 seconds at 3,000/s on the same process. Retain initial conditioning misses in `*-condition.json`. The second warm-up must achieve 2,970–3,030 requests/s for 9.9–10.1 seconds with full acceptance and no warnings or reported drops. Exclude both warm-ups from measured work.
+- Run three measurements per receiver. Require peak and final starts within 1% of target, valid timing, full acceptance, zero measured drops and successful delivery and drain. Preserve failed windows. Report latency before, during and after the surge. Passing the workload establishes neither a latency guarantee nor a capacity limit.
+- Use a fresh Kafka topic. The runner checks that the initial log end is zero and that the final offset matches successful producer completions, including warm-ups. This checks aggregate volume only.
 
 ## Execution Rules
 

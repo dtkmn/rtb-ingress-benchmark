@@ -87,7 +87,7 @@ module.exports = { Kafka, logLevel: { NOTHING: 0 } };
 
 
 class KafkaReaderGuardTests(unittest.TestCase):
-    def invoke(self, scenario, *, count=1, timeout_ms=300, prior_output=None):
+    def invoke(self, scenario, *, count=1, timeout_ms=300, prior_output=None, offsets_only=False):
         node = shutil.which("node")
         if not node:
             self.skipTest("Node.js is required to execute the reader")
@@ -110,7 +110,8 @@ class KafkaReaderGuardTests(unittest.TestCase):
             started = time.monotonic()
             result = subprocess.run([node, str(script), "--topic", "guard-topic",
                                      "--count", str(count), "--output", str(output),
-                                     "--bootstrap", "isolated-fake:1", "--timeout-ms", str(timeout_ms)],
+                                     "--bootstrap", "isolated-fake:1", "--timeout-ms", str(timeout_ms),
+                                     *(["--offsets-only", "true"] if offsets_only else [])],
                                     env=env, capture_output=True, text=True, timeout=3)
             elapsed = time.monotonic() - started
             self.assertTrue(output.exists(), result.stderr)
@@ -179,6 +180,16 @@ class KafkaReaderGuardTests(unittest.TestCase):
         self.assert_failure(result, evidence, "Observed record count differs")
         self.assertEqual(evidence["broker_offsets"][0]["offset"], "1")
         self.assertEqual(len(evidence["records"]), 2)
+
+    def test_offsets_only_checks_the_count_without_collecting_payloads(self):
+        result, evidence, events, _ = self.invoke("no_records", offsets_only=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(evidence["offsets_only"])
+        self.assertEqual(evidence["broker_offsets"][0]["offset"], "1")
+        self.assertEqual(evidence["records"], [])
+        self.assertNotIn("consumer.connect", [e["event"] for e in events])
+        result, evidence, _, _ = self.invoke("no_records", offsets_only=True, count=0)
+        self.assert_failure(result, evidence, "Broker log-end")
 
     def test_nonempty_or_excess_log_end_count_blocks_consumer_start(self):
         for count in (0, 1):

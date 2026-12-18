@@ -3,108 +3,95 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Benchmark Methodology</title>
-    <meta
-      name="description"
-      content="Methodology and interpretation guide for the RTB Ingress Benchmark dashboard."
-    />
-    <link rel="icon" href="../assets/brand/rtb-ingress-icon.svg" type="image/svg+xml" />
+    <title>Benchmark methodology</title>
+    <meta name="description" content="See how the traffic surge benchmark measures latency and recovery, how Kafka delivery modes differ and how to read historical results." />
+    <link rel="icon" href="../assets/brand/rtb-ingress-icon.svg?v=2" type="image/svg+xml" sizes="any" />
     <link rel="stylesheet" href="../assets/styles.css" />
+    <meta property="og:title" content="Benchmark methodology | RTB Ingress Benchmark" />
+    <meta property="og:description" content="See how the traffic surge benchmark measures latency and recovery, how Kafka delivery modes differ and how to read historical results." />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://danieltse.org/rtb-ingress-benchmark/methodology/" />
+    <meta property="og:image" content="https://danieltse.org/rtb-ingress-benchmark/assets/brand/rtb-ingress-social-preview.png?v=2" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta property="og:image:alt" content="RTB Ingress Benchmark. Each of seven receivers gets the same 90-second schedule. The target rises from 3,000 to 4,500 requests per second and returns to 3,000." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content="https://danieltse.org/rtb-ingress-benchmark/assets/brand/rtb-ingress-social-preview.png?v=2" />
+    <meta name="twitter:image:alt" content="RTB Ingress Benchmark. Each of seven receivers gets the same 90-second schedule. The target rises from 3,000 to 4,500 requests per second and returns to 3,000." />
   </head>
-  <body>
-    <header class="site-header">
-      <div class="brand-block">
-        <a class="brand-lockup" href="../" aria-label="RTB Ingress Benchmark dashboard">
-          <img src="../assets/brand/rtb-ingress-icon.svg" alt="" />
-          <span>RTB Ingress Benchmark</span>
+  <body data-page="methodology">
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <div class="wrap masthead">
+        <a class="brand" href="../index.html">
+          <img src="../assets/brand/rtb-ingress-icon.svg" width="32" height="32" alt="" />
+          RTB Ingress Benchmark
         </a>
-        <h1>How to read these rankings</h1>
-        <p class="lede">
-          This dashboard is intentionally mode-specific. It is designed to clarify tradeoffs, not
-          flatten them into one universal winner board.
-        </p>
+        <nav aria-label="Primary">
+          <a href="../index.html">Dashboard</a>
+          <a href="../history/index.html">History</a>
+          <a href="../methodology/index.html" aria-current="page">Methodology</a>
+        </nav>
+        <a class="github external" href="https://github.com/dtkmn/rtb-ingress-benchmark">GitHub</a>
       </div>
-      <nav class="top-nav">
-        <a href="../">Dashboard</a>
-        <a href="../history/">History</a>
-        <a href="./">Methodology</a>
-        <a href="https://github.com/dtkmn/rtb-ingress-benchmark">Repo</a>
-      </nav>
     </header>
 
-    <main class="page-shell">
-      <section class="panel prose-panel">
-        <div class="section-head">
-          <div>
-            <p class="eyebrow">Benchmark Modes</p>
-            <h2>Three modes, three different questions</h2>
-          </div>
-        </div>
-        <div class="mode-explainer-grid">
-          <article class="mode-card mode-confirm">
-            <h3>Confirm</h3>
-            <p>
-              Measures combined HTTP handling plus Kafka delivery confirmation. Useful for more
-              conservative ingress behavior where the broker stays in the request path.
-            </p>
-          </article>
-          <article class="mode-card mode-http-only">
-            <h3>HTTP-only</h3>
-            <p>
-              Measures request parsing, validation, filtering, and response handling without Kafka.
-              This is the cleanest read on framework/runtime overhead.
-            </p>
-          </article>
-          <article class="mode-card mode-enqueue">
-            <h3>Enqueue</h3>
-            <p>
-              Measures HTTP handling plus client enqueue/fire-and-forget behavior. Faster than
-              confirm, but not equivalent to durable end-to-end delivery.
-            </p>
-          </article>
+    <main class="wrap" id="main">
+      <section class="intro">
+        <h1>Benchmark methodology</h1>
+        <p>The traffic surge benchmark measures how latency changes as traffic rises and returns to baseline. The historical rankings show how much work each receiver completes at fixed concurrency.</p>
+        <div class="actions">
+          <a class="button external" href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/docs/AWS_LEVEL4.md">Run on AWS</a>
+          <a class="external" href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/QUICKSTART.md#performance-testing">Run locally</a>
         </div>
       </section>
 
-      <section class="panel prose-panel">
-        <div class="section-head">
-          <div>
-            <p class="eyebrow">Fairness Controls</p>
-            <h2>What is held constant</h2>
-          </div>
+      <article>
+        <h2>Traffic schedule</h2>
+        <div>
+          <p>k6 starts requests on a schedule, independently of when earlier requests finish. Every receiver sees the same target over 90 seconds. The chart shows that schedule. Actual starts and response times come from the run.</p>
+          <dl class="phases">
+            <dt>0–45 s</dt><dd>Baseline at 3,000 requests/s</dd>
+            <dt>45–50 s</dt><dd>Ramp up to 4,500 requests/s</dd>
+            <dt>50–60 s</dt><dd>Hold at 4,500 requests/s</dd>
+            <dt>60–65 s</dt><dd>Ramp down to 3,000 requests/s</dd>
+            <dt>65–90 s</dt><dd>Recover at 3,000 requests/s</dd>
+          </dl>
+          <p>We compare four ten-second periods. Before is 35–45 s, peak is 50–60 s, recovery is 65–75 s and final is 80–90 s. We group requests by start time. The p99 is the time by which 99% of those requests finished.</p>
+          <p>Each dashboard value is the median of three runs. The range under peak p99 shows the lowest and highest of those three percentiles. All runs used the same host pair, so small differences may change on another pair.</p>
+          <p>Requests per CPU second divides the whole run’s requests by the CPU time the receiver and Kafka used through settlement. It excludes k6. Higher values mean greater CPU efficiency at this load.</p>
         </div>
-        <ul class="notes-list">
-          <li>Workload shape, service set, CPU budget, memory budget, and Kafka broker budget.</li>
-          <li>The `strict-1` preset pins confirm runs to one clean HTTP lane where possible, one logical producer lane, and one Kafka partition.</li>
-          <li>Explicit concurrency knobs such as `HTTP_SERVER_WORKERS`, `GOMAXPROCS`, and Quarkus I/O threads.</li>
-          <li>Shared Kafka producer tuning where the client library allows it.</li>
-          <li>Mode-specific rankings instead of one global leaderboard.</li>
-        </ul>
-      </section>
-
-      <section class="panel prose-panel">
-        <div class="section-head">
-          <div>
-            <p class="eyebrow">Read Carefully</p>
-            <h2>What these rankings do not mean</h2>
-          </div>
+      </article>
+      <article>
+        <h2>What stays fixed</h2>
+        <div>
+          <p>After calibration and image checks, each of the seven receivers gets two ten-second warm-ups and three measurements. The AWS setup runs k6 on a separate host so it does not compete with Kafka or the receiver for CPU.</p>
+          <p>The surge benchmark uses the strict-1 profile, one Kafka partition and one producer lane. It requests zero linger. Go uses a one-nanosecond minimum and KafkaJS lacks this setting. The <a href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/docs/BENCHMARK_CONTRACT.md#traffic-surge-benchmark">benchmark contract</a> covers the controls and acceptance checks.</p>
         </div>
-        <ul class="notes-list">
-          <li>They are not universal backend rankings.</li>
-          <li>They do not replace workload-specific capacity testing on production-like infrastructure.</li>
-          <li>They do not make startup time, memory footprint, and steady-state throughput interchangeable.</li>
-          <li>They do not justify language-war conclusions without looking at bottlenecks and tradeoffs.</li>
-        </ul>
-        <p class="methodology-links">
-          Canonical repo docs:
-          <a href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/docs/BENCHMARK_CONTRACT.md"
-            >Benchmark Contract</a
-          >
-          ·
-          <a href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/docs/BENCHMARK_HISTORY.md"
-            >Benchmark History</a
-          >
-        </p>
-      </section>
+      </article>
+      <article>
+        <h2>Delivery modes</h2>
+        <div>
+          <p><strong>Confirm</strong> waits for the Kafka leader to acknowledge the write before returning success. The traffic surge benchmark uses this mode.</p>
+          <p><strong>HTTP-only</strong> measures HTTP handling, parsing, validation and filtering with Kafka out of the request path.</p>
+          <p><strong>Enqueue</strong> returns success once the client accepts the record into its local queue. Delivery can still fail later.</p>
+        </div>
+      </article>
+      <article>
+        <h2>Historical rankings</h2>
+        <div>
+          <p>At fixed concurrency each virtual user waits for its response before sending the next request. Faster responses allow more requests per second. Compare results within a single snapshot to keep the workload, hardware and settings consistent.</p>
+          <p><strong>Req/s per stack core</strong> divides throughput by average sampled CPU usage across the receiver and, when enabled, Kafka. Older snapshots use the receiver CPU limit as the denominator. These two measures have different meanings.</p>
+          <p><strong>CPU and memory</strong> are receiver averages. CPU usage can exceed 100% when a process uses more than one core. Open snapshot details for the exact budgets and revision.</p>
+          <a class="forward" href="../history/index.html">View history</a>
+        </div>
+      </article>
     </main>
+
+    <footer class="wrap">
+      <strong>RTB Ingress Benchmark</strong>
+      <a class="external" href="https://github.com/dtkmn/rtb-ingress-benchmark">GitHub</a>
+    </footer>
   </body>
 </html>

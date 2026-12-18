@@ -1,63 +1,47 @@
 <p>
-  <img src="site/src/assets/brand/rtb-ingress-icon.svg" alt="RTB Ingress Benchmark icon" width="72" height="72" />
+  <img src="site/src/assets/brand/rtb-ingress-icon.svg" alt="RTB Ingress Benchmark waveform logo" width="72" height="72" />
 </p>
 
 # **RTB Ingress Benchmark Harness**
 
 A living benchmark harness for RTB-style ingress services across popular backend runtimes and frameworks.
 
-## Published historical snapshots
+The **traffic surge benchmark** compares latency and recovery across seven receivers. Over 90 seconds, k6 raises the target from 3,000 to 4,500 requests/s, then returns to 3,000 requests/s. Each receiver waits for the Kafka leader's acknowledgement before returning HTTP success.
 
-The July 2026 snapshots used the revisions and controls shown below, with average CPU use from periodic samples. The [current benchmark](QUICKSTART.md#performance-testing) defaults to `strict-1` in all three modes and measures CPU seconds from cumulative counters. Compare historical rankings only within each snapshot.
+For comparisons, [set up two AWS instances](docs/AWS_LEVEL4.md) so k6 has its own CPU and memory. From a clean, published checkout, the following command starts both hosts, collects results and cleans up. Budget about **US$0.83 per hour** in Northern Virginia before extras.
 
-The source of truth for the published dashboard is `site/src/data/site-data.json`.
-Local runs under `results/` are scratch data until their snapshot IDs are explicitly promoted through `site/src/data/published-snapshots.json`.
+```bash
+python3 scripts/run-aws-level4.py --run
+```
 
-| Mode | Published snapshot | Git SHA | Primary metric | Current published top result |
-|------|--------------------|---------|----------------|------------------------------|
-| `confirm` | 2026-07-03 (`20260703-225123`, strict-1) | `271b287` | `req/s / measured stack avg core` | Rust / Actix, 25949.22 req/s/core |
-| `http-only` | 2026-07-04 (`20260704-152658`, fixed-envelope) | `eabb0d0` | `req/s / measured stack avg core` | Rust / Actix, 47233.18 req/s/core |
-| `enqueue` | 2026-07-04 (`20260704-162801`, fixed-envelope) | `eabb0d0` | `req/s / measured stack avg core` | Rust / Actix, 27254.87 req/s/core |
+Use the [local quickstart](QUICKSTART.md#performance-testing) to check your setup without AWS charges. The [standard commands](#run-the-benchmark-from-a-fresh-checkout) measure throughput at fixed concurrency.
 
-Latest published `confirm` ranking (`20260703-225123`, strict-1):
+## AWS traffic surge results
 
-| Rank | Service | `req/s / measured stack avg core` | Raw `req/s avg` | p95 avg |
-|-----:|---------|----------------------------------:|----------------:|--------:|
-| 1 | Rust / Actix | 25949.22 | 7282.62 | 17.69 ms |
-| 2 | Spring WebFlux | 16441.36 | 7066.73 | 18.32 ms |
-| 3 | Quarkus JVM | 14680.41 | 6673.32 | 19.46 ms |
-| 4 | Go / Gin | 14204.53 | 6917.08 | 19.73 ms |
-| 5 | Quarkus Native | 12178.90 | 6254.72 | 20.98 ms |
-| 6 | Python / FastAPI | 8655.38 | 5834.24 | 21.57 ms |
-| 7 | Node / Fastify | 3521.52 | 6358.03 | 21.31 ms |
+[Explore the dashboard](https://danieltse.org/rtb-ingress-benchmark/#rankings) · [View historical rankings](https://danieltse.org/rtb-ingress-benchmark/history/) · [Benchmark contract](docs/BENCHMARK_CONTRACT.md#traffic-surge-benchmark)
 
-Published snapshot controls:
+On **18 December 2026**, all seven receivers handled the 50% surge. Peak traffic ranged from 4,499.6 to 4,500.3 starts/s. All 6,142,227 measured requests returned HTTP 200. k6 reported zero dropped iterations during measurement. The generator started 273 fewer requests than scheduled across the 21 windows. Each window stayed within its timing allowance.
 
-- **Workload:** `100` VUs for `30s` with `10s` warmup
-- **Budget:** receiver `2.0 CPU / 768m`, Kafka `2.0 CPU / 1g`
-- **Strict `confirm`:** `BENCHMARK_PRESET=strict-1`, one HTTP lane, one producer lane, one Kafka partition, topic `bids-strict-1`, retries `0`; excludes `spring-virtual-receiver`
-- **Latest strict `confirm` metadata:** `git_dirty=false`, Quarkus platform `3.37.1`, Docker `29.6.1`, Compose `5.1.4`
-- **`http-only` and `enqueue`:** `BENCHMARK_PRESET=custom`, `BENCHMARK_FAIRNESS_PROFILE=fixed-envelope`, derived parallelism `2`, producer pool `2`, topic `bids` with `3` partitions; includes all 8 receiver lanes
-- **Latest fixed-envelope metadata:** `git_dirty=false`, Quarkus platform `3.37.1`, Docker `29.6.1`, Compose `5.3.0`
-- **Kafka tuning:** `linger=10ms`, `batch=131072`, `request_timeout=5000ms`, `retry_backoff=100ms`; `confirm` uses `acks=1`, `enqueue` uses `acks=0`
-- **Promotion gate:** a local result is not dashboard-published unless its ID is listed in `site/src/data/published-snapshots.json`
+**Latency in milliseconds.** Each value is the median of three measurements per receiver. The range spans the three peak p99 values. Lower latency and higher requests per CPU second are better.
 
-Current published takeaways:
+| Receiver | Before p99 | Peak p95 | Peak p99 | Peak p99 range | Recovery p99 | Final p99 | Req/CPU s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Quarkus JVM | 1.868 | 1.134 | **1.524** | 1.470–1.543 | 1.848 | 1.843 | 5,500 |
+| Rust | 1.820 | 1.180 | **1.600** | 1.533–1.617 | 1.902 | 1.841 | 6,810 |
+| Spring WebFlux | 2.042 | 1.233 | **1.774** | 1.692–1.846 | 2.040 | 2.028 | 4,573 |
+| Go | 3.281 | 1.647 | **2.719** | 2.393–3.044 | 3.222 | 3.413 | 4,997 |
+| Quarkus Native | 3.436 | 1.583 | **4.166** | 4.150–4.383 | 3.441 | 3.494 | 3,744 |
+| Node.js / Fastify | 3.897 | 3.174 | **7.932** | 6.875–8.332 | 4.146 | 3.940 | 3,701 |
+| Python / FastAPI | 3.513 | 7.320 | **19.567** | 19.124–41.894 | 3.495 | 3.519 | 3,131 |
 
-- In the latest published strict-1 `confirm` run, Rust led the primary CPU-normalized result at 25949.22 req/s/core and also led raw throughput at 7282.62 req/s.
-- Spring WebFlux stayed strong in second at 16441.36 req/s/core; Quarkus JVM ranked third by CPU-normalized efficiency at 14680.41 req/s/core even though Go had higher raw throughput.
-- In the latest published fixed-envelope `http-only` run, Rust led both CPU-normalized capacity at 47233.18 req/s/core and raw throughput at 39292.74 req/s.
-- In the latest published fixed-envelope `enqueue` run, Rust led both CPU-normalized capacity at 27254.87 req/s/core and raw throughput at 37529.38 req/s; Quarkus JVM ranked second by CPU-normalized efficiency at 17280.18 req/s/core.
-- The matched July 4 `http-only` -> `enqueue` delta shows Rust retained 95.51% of raw HTTP-only throughput, Quarkus JVM retained 88.22%, and Node retained 55.15%. That is the point: Kafka-path behavior is not the same question as pure HTTP framework overhead.
-- The published set is still mode-specific: `confirm` is the July 3 strict-1 run at `271b287`, while `http-only` and `enqueue` are the July 4 fixed-envelope runs at `eabb0d0`. Do not collapse them into one universal winner.
+Quarkus JVM had the lowest median peak p99, with a range that overlapped Rust’s. Rust processed the most requests per CPU second. Python showed the widest variation at peak and returned close to its baseline during recovery.
 
-Publishing policy:
+- **Timing** uses request start times. Before covers 35–45 s, peak 50–60 s, recovery 65–75 s and final 80–90 s. Each percentile is calculated separately for each run, then summarised by its median.
+- **CPU efficiency** divides requests by combined receiver and Kafka CPU seconds through settlement for each 90-second run. The calculation excludes the load generator.
+- **Environment** used two AWS EC2 `m7i.2xlarge` hosts in `us-east-1a` running Ubuntu 24.04 x86-64, Docker 29.10.2 and Compose 5.8.1. On its own host, k6 2.4.0 preallocated 400 virtual users and varied the active count to meet the target rate. The receiver had 2 vCPUs and 768 MiB. Kafka had 2 vCPUs and 1 GiB.
+- **Configuration** used clean revision [`818f8fc`](https://github.com/dtkmn/rtb-ingress-benchmark/commit/818f8fc1eec5d0856aeb338ff359c4ffe3b99d5c), Quarkus 4.0.1 and `strict-1` Kafka confirm with `acks=1`, one partition and 0 ms requested linger. The [snapshot data](site/src/data/site-data.json) records the comparison as `20261218-044907`.
 
-- Local runs are exploratory by default and should not be treated as published baselines automatically.
-- Promote a run only when there is a meaningful trigger such as a major runtime/framework upgrade, a request-path change, a Kafka/client tuning change, a new service, or a benchmark-method change.
-- Update the published snapshot only when the result is trusted, comparable enough to interpret, and worth calling out.
-
-For the published snapshot data, see the GitHub Pages dashboard and the committed dashboard data snapshot in `site/src/data/site-data.json`. For the rules behind these runs, see [docs/BENCHMARK_CONTRACT.md](docs/BENCHMARK_CONTRACT.md). For the timeline, local exploratory notes, and publication policy, see [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md). For the manual MCP-backed seeded API proof, see [docs/MCP_ZAP_SECURITY_GATE.md](docs/MCP_ZAP_SECURITY_GATE.md).
+The three runs shared one host pair. They describe latency under this load. For throughput at fixed concurrency, see the [July rankings](https://danieltse.org/rtb-ingress-benchmark/history/?snapshot=20260703-225123#rankings). Those tests used a different workload and sampled CPU usage.
 
 ## **1\. What the benchmark measures**
 
@@ -410,6 +394,26 @@ The runner builds local images, checks [receiver conformance](tests/conformance/
 
 The runner handles Kafka topic setup, receiver checks and result collation automatically. The [offline fixture checker](tests/conformance/README.md#check-the-fixtures-and-tools), [full-stack smoke test](QUICKSTART.md#automated-test), dependency checker and dashboard builder serve separate tasks.
 
+### Variable traffic and recovery
+
+After [setup](QUICKSTART.md#performance-testing), run the traffic surge benchmark. k6 schedules new requests independently of response times. The runner calibrates k6, checks conformance and gives each receiver two 10-second warm-ups followed by three 90-second measurements.
+
+```bash
+COMPOSE_PROJECT_NAME=rtblevel4 BENCHMARK_WORKLOAD=level4 scripts/run-benchmark-matrix.sh
+```
+
+Read `traffic.csv` by request start time. Compare the 10-second holds before the surge (35–45 s), at peak (50–60 s), during recovery (65–75 s) and at the end (80–90 s). Check actual starts/s, p95 and p99 latency, HTTP 503s and other errors. See the [benchmark contract](docs/BENCHMARK_CONTRACT.md#traffic-surge-benchmark) for the acceptance checks and Kafka client differences.
+
+For a custom curve, omit `BENCHMARK_WORKLOAD` and supply six positive integer rates in `TRAFFIC_RATES`. k6 holds the first rate for 15 seconds, then ramps for 5 seconds and holds for 10 seconds per subsequent rate. Try `TRAFFIC_RATES=20,50,100,150,50,20 PREALLOCATED_VUS=64` for a small local exercise. The same custom settings work with `k6 run k6/load-test.js` against a running receiver. Leave `VUS`, `RATE`, `DURATION` and k6 executor overrides unset. The pool defaults to 400 virtual users. `MAX_VUS` defaults to `PREALLOCATED_VUS`.
+
+Read the `run_` columns **once per window**. Each phase repeats them.
+
+- `run_dropped_iterations` counts attempts k6 could not start. Any drop fails the run. Check generator headroom and response times before attributing drops to the receiver.
+- `run_schedule_delta` is starts plus drops minus the volume planned across all holds and ramps. A positive delta fails. A negative delta must fit within `run_shortfall_limit`.
+- `run_first_start_ms` and `run_last_start_ms` measure elapsed time from scenario start. k6 can spend time activating virtual users before it schedules arrivals. The limit subtracts the first arrival interval from the first start time, allows 1 ms for clock precision and caps the delay at 20 ms. It uses the **final** rate and accounts for rounding at the deadline. Older summaries without timing data retain a one-start shortfall limit.
+
+The timing allowance never excuses a dropped, unfinished or failed request. Check that traffic reached the end of the final hold. The phase report remains available when the matrix reaches collation. Successful runs also write `runs.csv`. Variable traffic measures responses to a specified load. It cannot establish maximum capacity. A surge result appears on the dashboard only after review and explicit inclusion in the snapshot list. Omit both `BENCHMARK_WORKLOAD` and `TRAFFIC_RATES` to return to the standard benchmark.
+
 ### Other delivery modes and resource settings
 
 Use `BENCHMARK_PRESET=custom` for the historical `fixed-envelope` profile. This example includes Spring virtual threads and explicitly sets the custom `enqueue` default of `acks=0`. The client can then report success without a broker acknowledgement.
@@ -489,24 +493,25 @@ The local Kafka broker is now more explicit too:
 
 This is still a single-broker local stack, so it is not true high availability. Real durability improvements require a multi-broker cluster with replication factor greater than `1`.
 
-Each matrix run now produces collated artifacts under `results/<timestamp>/`, including `runs.csv`, `summary.csv`, `summary.md`, `summary.json`, and `mode-comparison.csv` when a compatible opposite-mode run is available.
+Standard matrix runs produce collated artifacts under `results/<timestamp>/`, including `runs.csv`, `summary.csv`, `summary.md`, `summary.json`, and `mode-comparison.csv` when a compatible opposite-mode run is available.
 
 ### Read the results
 
-Open `results/<timestamp>/summary.md` and review each repeat in `runs.csv`. Check failed and filtered requests, dropped iterations and p95/p99 latency before comparing throughput. Read accepted HTTP responses, local admissions and Kafka client completions separately, especially in `enqueue` mode.
+For [variable traffic](#variable-traffic-and-recovery), open `traffic.csv`. For a standard run, open `results/<timestamp>/summary.md` and review each repeat in `runs.csv`. Check failed and filtered requests, dropped iterations and p95/p99 latency before comparing throughput. Read accepted HTTP responses, local admissions and Kafka client completions separately, especially in `enqueue` mode.
 
 The runner divides the HTTP request count by CPU seconds from cumulative Docker counters for the receiver and, in Kafka modes, the broker. The CPU measurement starts after warmup and includes the time spent finishing outstanding work after k6 stops. Compare runs with matching workloads and controls. See the [benchmark contract](docs/BENCHMARK_CONTRACT.md) for details.
 
-To keep the README readable, only the latest verified baseline snapshot should live near the top of this file. Put monthly updates and historical snapshots in [docs/BENCHMARK_HISTORY.md](docs/BENCHMARK_HISTORY.md).
+See [Benchmark History](docs/BENCHMARK_HISTORY.md) for earlier workloads and revisions.
 
-The repo also ships a static GitHub Pages dashboard under `site/`. Build the dashboard from the committed published data with:
+To view the dashboard offline, build it from the published snapshots and open `site/dist/index.html`. Rebuild after changing the source or snapshot data.
 
 ```bash
 python3 scripts/build_benchmark_site.py
-python3 -m http.server -d site/dist 8000
 ```
 
-To publish a trusted result, first add its exact result directory ID to `site/src/data/published-snapshots.json`, then refresh the committed data snapshot:
+For a local web preview, run `python3 -m http.server --bind 127.0.0.1 -d site/dist 8000` and visit [the dashboard](http://127.0.0.1:8000/).
+
+For a fixed-concurrency snapshot, add the reviewed result directory ID to `site/src/data/published-snapshots.json` and refresh the committed data. For a surge comparison, include the reviewed phase medians and ranges in `site/src/data/site-data.json` under the same allowlisted ID. The refresh preserves these aggregates because a whole-run summary cannot recover phase percentiles.
 
 ```bash
 BENCHMARK_SITE_REFRESH_DATA=1 python3 scripts/build_benchmark_site.py
@@ -634,7 +639,3 @@ findings or invalid dependency exports fail the job; no scanner API token is nee
 Java POM, Maven wrapper, JDK version, and audit workflow changes trigger checks on
 pull requests targeting `main` and pushes to `main`. The audit also runs weekly
 and can be started manually. CodeQL separately checks the application source code.
-
----
-
-*The published July 2026 snapshots used an M-series Mac with Docker Desktop.*
