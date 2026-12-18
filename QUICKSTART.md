@@ -112,7 +112,7 @@ Use a clean Git checkout on a quiet host. The commands below share one machine b
 
 Install Docker Engine 28+, Docker Compose v2.17+ with BuildKit and Buildx, Bash, Git, Python 3.10+, curl, k6 and Node.js 24–26 with npm. Use the host's native CPU architecture. Keep loopback ports `9092`, `8070`–`8073` and `8075`–`8077` free. If you started the example stack above, [stop it](#clean-up) first.
 
-The local traffic surge runner looks for k6 in `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`, in that order. For a different installation, set `BENCHMARK_K6_BIN` to the absolute path of your trusted k6 executable before validation and keep it set for the run.
+The local traffic surge runner checks `/opt/homebrew/bin/k6`, `/usr/local/bin/k6`, `/usr/bin/k6` and `/bin/k6`, in that order. To choose among installed versions, set `BENCHMARK_K6_BIN` to one of those exact paths before validation and keep it set for the run. Other paths are rejected.
 
 For CPU measurements, select a Docker context with a local Unix socket and use curl with Unix socket support.
 

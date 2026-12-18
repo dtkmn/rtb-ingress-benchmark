@@ -298,29 +298,14 @@ validate_profile() {
   fi
 }
 
-generator_executable() {
-  local tool="$1"
-  # A separate assignment also clears paths cached by macOS Bash 3.2.
-  local PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
-  type -P "$tool"
-}
-
 validate_service_set
 validate_profile
-# Use one executable for surge calibration, warm-ups and measurement.
 generator_bin=k6
 remote_generator=false
 if [[ -n "${BENCHMARK_K6_HOST+x}${BENCHMARK_TARGET_IP+x}" ]]; then
   require_value BENCHMARK_WORKLOAD "$BENCHMARK_WORKLOAD" level4 "a separate k6 generator"
-  generator_bin="$(generator_executable python3)" || fail_guardrail "Python 3 is required for the separate generator"
-  "$generator_bin" k6/remote.py --check || fail_guardrail "Set BENCHMARK_K6_HOST and BENCHMARK_TARGET_IP to distinct private IPv4 addresses"
   command -v ssh >/dev/null || fail_guardrail "ssh is required on the benchmark host"
   remote_generator=true
-elif [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
-  generator_bin="${BENCHMARK_K6_BIN:-$(generator_executable k6 || true)}"
-  if [[ "$generator_bin" != /* || ! -f "$generator_bin" || ! -x "$generator_bin" ]]; then
-    fail_guardrail "Set BENCHMARK_K6_BIN to the absolute path of a trusted k6 executable"
-  fi
 fi
 if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
   require_value BENCHMARK_PRESET "$BENCHMARK_PRESET" strict-1 level4
@@ -336,7 +321,13 @@ if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
   require_value BENCHMARK_KAFKA_CPUS "${BENCHMARK_KAFKA_CPUS:-2.0}" 2.0 level4
   require_value BENCHMARK_KAFKA_MEMORY "${BENCHMARK_KAFKA_MEMORY:-1g}" 1g level4
   command -v node >/dev/null || fail_guardrail "Level 4 calibration requires Node.js"
-  node --check k6/calibrate.mjs
+  generator_bin="$(node k6/calibrate.mjs --print-generator)" || fail_guardrail "Could not select the calibration executable"
+  if [[ "$remote_generator" == true ]]; then
+    "$generator_bin" k6/remote.py --check || fail_guardrail "Set BENCHMARK_K6_HOST and BENCHMARK_TARGET_IP to distinct private IPv4 addresses"
+  else
+    # Keep the same approved k6 selection if another installation appears before calibration.
+    export BENCHMARK_K6_BIN="$generator_bin"
+  fi
 fi
 
 QUARKUS_RECEIVER_PLATFORM_VERSION=""
@@ -767,7 +758,7 @@ if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
   grep -E '^(workload|generator|duration|rate|vus|warmup_duration|warmup_rate|traffic_rates|traffic_timing|preallocated_vus|max_vus)=' \
     "$OUT_DIR/run-meta.txt" >"$calibration/run-meta.txt"
   printf 'services=calibration\nrepeats=1\ndelivery_mode=http-only\nkafka_enabled=false\nwarmup_count=1\n' >>"$calibration/run-meta.txt"
-  env -u GOMAXPROCS TRAFFIC_RATES="$TRAFFIC_RATES" node k6/calibrate.mjs "$calibration" "$generator_bin"
+  env -u GOMAXPROCS TRAFFIC_RATES="$TRAFFIC_RATES" node k6/calibrate.mjs "$calibration"
   python3 scripts/collate-benchmark-results.py --calibration "$calibration"
 fi
 

@@ -1,15 +1,33 @@
 // Run only before Level 4. Count completed POSTs independently of k6.
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { isAbsolute } from 'node:path';
 
-const [, , directory, generator] = process.argv;
-if (!generator || !isAbsolute(generator)) throw new Error('Calibration requires an absolute executable path');
+const directory = process.argv[2];
+if (!directory || process.argv.length !== 3) throw new Error('Usage: node k6/calibrate.mjs <directory|--print-generator>');
 const rates = process.env.TRAFFIC_RATES;
 const remote = 'BENCHMARK_K6_HOST' in process.env || 'BENCHMARK_TARGET_IP' in process.env;
-if (remote) execFileSync(generator, ['k6/remote.py', '--check']);
+
+// The matrix uses this same selection for the warm-ups and measured windows.
+const installedPaths = remote
+    ? ['/opt/homebrew/bin/python3', '/usr/local/bin/python3', '/usr/bin/python3', '/bin/python3']
+    : ['/opt/homebrew/bin/k6', '/usr/local/bin/k6', '/usr/bin/k6', '/bin/k6'];
+const requested = remote ? undefined : process.env.BENCHMARK_K6_BIN;
+const generator = installedPaths.find(path => {
+    if (requested && requested !== path) return false;
+    try {
+        accessSync(path, constants.X_OK);
+        return statSync(path).isFile();
+    } catch {
+        return false;
+    }
+});
+if (!generator) {
+    throw new Error(remote ? 'Python 3 is required for the separate generator'
+        : `Install k6 or set BENCHMARK_K6_BIN to an installed executable from: ${installedPaths.join(', ')}`);
+}
+
 const address = remote ? process.env.BENCHMARK_TARGET_IP : '127.0.0.1';
 let requests = 0;
 const server = createServer((req, res) => {
@@ -46,11 +64,16 @@ async function run(name, duration, rate, traffic) {
     if (requests - before !== metrics.http_reqs.count) throw new Error('Calibration POST count mismatch');
 }
 
-server.listen(remote ? 8074 : 0, address);
-await once(server, 'listening');
-try {
-    await run('warmup', '10s', rates.split(',')[0], '');
-    await run('run-01-summary', '90s', '0', rates);
-} finally {
-    server.close();
+if (directory === '--print-generator') {
+    console.log(generator);
+} else {
+    if (remote) execFileSync(generator, ['k6/remote.py', '--check']);
+    server.listen(remote ? 8074 : 0, address);
+    await once(server, 'listening');
+    try {
+        await run('warmup', '10s', rates.split(',')[0], '');
+        await run('run-01-summary', '90s', '0', rates);
+    } finally {
+        server.close();
+    }
 }

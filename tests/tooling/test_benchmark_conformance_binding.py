@@ -58,6 +58,12 @@ class ImageBindingTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('fairness_profile=fixed-envelope delivery_mode=enqueue acks=0', result.stdout)
             self.assertIn('spring-virtual-receiver', result.stdout)
+            # Even an executable named k6 on PATH cannot override the approved surge installations.
+            result = subprocess.run(['/bin/bash', str(MATRIX)], cwd=tmp,
+                                    env=dict(env, BENCHMARK_WORKLOAD='level4', BENCHMARK_K6_BIN=str(k6)),
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('BENCHMARK_K6_BIN', result.stderr)
             self.assertFalse(output.exists())
 
     def run_matrix(self, *, cached=True, report=None, actual=None, services=('go-receiver',),
@@ -163,11 +169,14 @@ elif name == 'curl':
 elif name == 'node':
     if '--offsets-only' in args:
         event('offsets', count=args[args.index('--count')+1])
-    elif '--check' not in args:
-        if os.getenv('BENCHMARK_K6_HOST'):
-            node = os.environ['BINDING_NODE']
-            os.execv(node, [node, '--require', './offline.cjs', *args])
-        assert args[-1] == os.environ['BENCHMARK_K6_BIN']
+    elif 'BENCHMARK_K6_HOST' in os.environ or 'BENCHMARK_TARGET_IP' in os.environ:
+        node = os.environ['BINDING_NODE']
+        os.execv(node, [node, '--require', './offline.cjs', *args])
+    elif args == ['k6/calibrate.mjs', '--print-generator']:
+        print(Path.cwd() / 'selected bin' / 'k6')
+    else:
+        assert args == ['k6/calibrate.mjs', str(Path(os.environ['OUT_DIR']) / 'calibration')]
+        assert os.environ['BENCHMARK_K6_BIN'] == str(Path.cwd() / 'selected bin' / 'k6')
         event('calibration', rates=os.environ['TRAFFIC_RATES'], gomaxprocs=os.getenv('GOMAXPROCS'))
 elif name == 'ssh':
     import subprocess
@@ -217,7 +226,6 @@ else:
                 pinned.parent.mkdir()
                 shutil.copy2(commands / 'k6', pinned)
                 (commands / 'k6').write_text('#!/bin/sh\nexit 92\n')
-                env['BENCHMARK_K6_BIN'] = str(pinned)
             env.update(workload)
         if strict:
             for key in ('BENCHMARK_PRESET', 'BENCHMARK_DELIVERY_MODE', 'BENCHMARK_FAIRNESS_PROFILE'):
@@ -287,6 +295,32 @@ else:
         self.assertTrue(any(e['kind'] == 'drain_guard' for e in calls))
         self.assertTrue(any(e['kind'] == 'collate' for e in calls))
 
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for calibration')
+    def test_calibration_rejects_executable_arguments_and_unapproved_installs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Fail safely if a regression reaches a child or opens the responder.
+            guard = Path(tmp) / 'guard.cjs'
+            guard.write_text("""
+const unexpected = () => { throw new Error('Unexpected calibration startup'); };
+require('node:child_process').execFileSync = unexpected;
+require('node:child_process').spawn = unexpected;
+require('node:http').Server.prototype.listen = unexpected;
+require('node:module').syncBuiltinESMExports();
+""")
+            cmd = [shutil.which('node'), '--require', str(guard), 'k6/calibrate.mjs']
+            remote = dict(BENCHMARK_K6_HOST='10.0.0.2', BENCHMARK_TARGET_IP='10.0.0.3')
+            for settings, args, message in [
+                    ({}, [tmp, sys.executable], 'Usage:'),
+                    (remote, [tmp, sys.executable], 'Usage:'),
+                    (dict(BENCHMARK_K6_BIN='k6'), ['--print-generator'], 'BENCHMARK_K6_BIN'),
+                    (dict(BENCHMARK_K6_BIN=sys.executable), [tmp], 'BENCHMARK_K6_BIN')]:
+                with self.subTest(args=args, settings=settings):
+                    result = subprocess.run([*cmd, *args], cwd=MATRIX.parents[1], env=settings,
+                                            capture_output=True, text=True, timeout=5)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+                    self.assertNotIn('Unexpected calibration startup', result.stderr)
+
     def test_level4_calibrates_then_conditions_and_warms_the_same_receiver(self):
         workload = {'BENCHMARK_WORKLOAD': 'level4', 'WARMUP_DURATION': '10s'}
         rates = '3000,3000,3000,4500,3000,3000'
@@ -316,7 +350,6 @@ else:
 
     def test_level4_rejects_conflicting_settings_before_startup(self):
         for key, value in [('WARMUP_DURATION', '0s'), ('MAX_VUS', '500'), ('BENCHMARK_KAFKA_LINGER_MS', '10'),
-                           ('BENCHMARK_K6_BIN', 'k6'),
                            ('TRAFFIC_RATES', '3000,3000,3000,5000,3000,3000')]:
             with self.subTest(key=key):
                 result, calls, _, _ = self.run_matrix(strict=True, workload={
@@ -328,7 +361,8 @@ else:
     @unittest.skipUnless(shutil.which('node'), 'requires Node.js for Level 4 calibration')
     def test_separate_generator_routes_all_five_windows_and_keeps_threshold_evidence(self):
         workload = dict(BENCHMARK_WORKLOAD='level4', WARMUP_DURATION='10s', BENCHMARK_K6_HOST='10.0.0.2',
-                        BENCHMARK_TARGET_IP='10.0.0.3', AWS_SESSION_TOKEN='fixture-only', BINDING_SSH_RESULT='99')
+                        BENCHMARK_TARGET_IP='10.0.0.3', AWS_SESSION_TOKEN='fixture-only', BINDING_SSH_RESULT='99',
+                        BENCHMARK_K6_BIN='ignored-on-target')
         result, calls, output, _ = self.run_matrix(strict=True, workload=workload)
         self.assertEqual(result.returncode, 99, result.stdout + result.stderr)
         self.assertFalse(any(e['kind'] == 'k6' for e in calls))
