@@ -1,4 +1,4 @@
-# Run Level 4 on AWS
+# Run the traffic surge benchmark on AWS
 
 One EC2 host runs k6. A second host runs Kafka and one receiver at a time. Both use the same public Git commit and the same Availability Zone in `us-east-1`. Use [local setup](../QUICKSTART.md#performance-testing) for a quick check without AWS charges.
 
@@ -18,7 +18,7 @@ python3 scripts/run-aws-level4.py --run
 
 The launcher detects your IPv4 with [AWS Check IP](https://checkip.amazonaws.com/) and allows SSH to the target only from that address. Only the target can SSH to the generator. Only the generator can reach the target's benchmark ports over the network. Both guests use temporary keys and fetch the public revision directly. Your AWS credentials stay on your machine.
 
-The [Level 4 workload](BENCHMARK_CONTRACT.md#level-4-reference-workload) calibrates k6, checks the receiver images, then runs two warm-ups and three 90-second measurements per receiver. It uses Kafka confirm mode and requests zero linger. Traffic rises from 3,000 to 4,500 requests/s and returns to 3,000.
+The launcher calibrates k6, checks the receiver images, then runs two warm-ups and three 90-second measurements per receiver. The [traffic surge benchmark](BENCHMARK_CONTRACT.md#traffic-surge-benchmark) uses Kafka confirm mode and requests zero linger. The target rate rises from 3,000 to 4,500 requests/s and returns to 3,000.
 
 ## Estimate the cost
 

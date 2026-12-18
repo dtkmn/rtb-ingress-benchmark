@@ -284,6 +284,8 @@ def build_snapshot(
 ) -> dict[str, object]:
     payload = json.loads(summary_path.read_text())
     meta = payload["meta"]
+    if meta.get("traffic_rates"):
+        raise RuntimeError("Variable traffic needs a reviewed phase summary in site-data.json.")
     timestamp = parse_timestamp(meta.get("timestamp"), summary_path.parent.name)
     raw_rows = payload["summary"]
     rows = [simplify_summary_row(row) for row in raw_rows]
@@ -348,6 +350,11 @@ def normalize_snapshot(
     normalized = dict(snapshot)
     normalized.setdefault("publication_state", publication_state)
     normalized.setdefault("source_kind", source_kind)
+    if normalized.get("workload_kind") == "surge":
+        # Phase percentiles cannot be reconstructed from a throughput summary.
+        if published_git_dirty_state(normalized) != "clean":
+            raise RuntimeError("Surge results require a clean benchmark revision.")
+        return normalized
     normalized.setdefault("benchmark_preset", "")
     normalized.setdefault("fairness_profile", "")
 
@@ -480,6 +487,10 @@ def build_published_site_data() -> dict[str, object]:
     missing = []
     rebuilt_from_results = False
     for snapshot_id in snapshot_ids:
+        existing = existing_snapshots.get(snapshot_id)
+        if existing and existing.get("workload_kind") == "surge":
+            snapshots.append(existing)
+            continue
         summary_path = RESULTS_DIR / snapshot_id / "summary.json"
         if summary_path.exists():
             snapshot = build_snapshot(summary_path)
@@ -539,14 +550,17 @@ def load_site_data(refresh_source_data: bool = False) -> dict[str, object]:
 
 
 def build_site() -> None:
+    site_data = load_site_data(refresh_source_data=env_flag("BENCHMARK_SITE_REFRESH_DATA"))
     if SITE_DIST_DIR.exists():
         shutil.rmtree(SITE_DIST_DIR)
-    shutil.copytree(SITE_SRC_DIR, SITE_DIST_DIR)
+    shutil.copytree(SITE_SRC_DIR, SITE_DIST_DIR, ignore=shutil.ignore_patterns(".DS_Store"))
 
-    site_data = load_site_data(refresh_source_data=env_flag("BENCHMARK_SITE_REFRESH_DATA"))
     data_path = SITE_DIST_DIR / "data" / "site-data.json"
     data_path.parent.mkdir(parents=True, exist_ok=True)
-    data_path.write_text(json.dumps(site_data, indent=2))
+    payload = json.dumps(site_data, indent=2)
+    data_path.write_text(payload)
+    # Browsers can load a classic script from file:// even when they block fetch().
+    data_path.with_suffix(".js").write_text(f"window.RTB_SITE_DATA = {payload};\n")
     (SITE_DIST_DIR / ".nojekyll").write_text("")
 
 

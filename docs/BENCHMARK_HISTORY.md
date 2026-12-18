@@ -16,7 +16,11 @@ This page keeps the dated benchmark trail so the README can stay focused on the 
 - If hardware, workload shape, benchmark preset, or fairness controls changed, say so explicitly and do not imply direct comparability.
 - A result is usually worth publishing only when the change is material enough to interpret, for example a visible throughput, latency, efficiency, or cross-mode rank shift.
 
-## Current Published Snapshots
+## AWS traffic surge · 18 December 2026
+
+The [dashboard](https://danieltse.org/rtb-ingress-benchmark/#rankings) compares peak latency and recovery during a scheduled 50% increase in requests. The [AWS results](../README.md#aws-traffic-surge-results) use the median of three measurements per receiver on one host pair. The fixed-concurrency snapshots below measure throughput under a different workload and use sampled CPU usage.
+
+## July 2026 fixed-concurrency snapshots
 
 - **Services:** July 3 `confirm` uses 7 strict-compatible receiver lanes; July 4 `http-only` and `enqueue` use all 8 receiver lanes
 - **Workload:** `100` VUs for `30s` with `10s` warmup
@@ -30,7 +34,7 @@ This page keeps the dated benchmark trail so the README can stay focused on the 
 | `http-only` | `20260704-152658` | `eabb0d0` | Rust / Actix, 47233.18 req/s/core |
 | `enqueue` | `20260704-162801` | `eabb0d0` | Rust / Actix, 27254.87 req/s/core |
 
-Current snapshot notes:
+The July snapshots used Docker Desktop on an M-series Mac. They differ in preset and service set.
 
 - `http-only` is the cleanest read on framework/runtime overhead for this setup.
 - `confirm` is the better read on conservative ingress behavior with Kafka delivery confirmation in the request path.
@@ -49,6 +53,7 @@ Current snapshot notes:
 
 | Snapshot Date | Git SHA | Modes | Services | Workload / Budget | Result Links | Notes |
 |---|---|---|---|---|---|---|
+| 2026-12-18 | [`818f8fc`](https://github.com/dtkmn/rtb-ingress-benchmark/commit/818f8fc1eec5d0856aeb338ff359c4ffe3b99d5c) | `confirm` | 7 receivers | `strict-1`, 3,000 → 4,500 → 3,000 requests/s, 2 vCPUs per container, 768 MiB receiver and 1 GiB Kafka | [AWS results](../README.md#aws-traffic-surge-results) · [Snapshot data](../site/src/data/site-data.json) | Scheduled arrivals with a separate k6 host. CPU counters include settlement. |
 | 2026-07-04 | `eabb0d0` | `http-only`, `enqueue` | 8 receiver lanes | `custom` fixed-envelope, `100` VUs, `30s`, receiver `2.0 CPU / 768m`, Kafka `2.0 CPU / 1g`, Quarkus platform `3.37.1`, `git_dirty=false` | [`http-only`](../results/20260704-152658/summary.md) · [`enqueue`](../results/20260704-162801/summary.md) | Latest published fixed-envelope baseline set. Rust led `http-only` at 47233.18 req/s/core and 39292.74 raw req/s; Rust also led `enqueue` at 27254.87 req/s/core and 37529.38 raw req/s. |
 | 2026-07-03 | `271b287` | `confirm` | 7 strict-compatible receiver lanes | `strict-1`, `100` VUs, `30s`, receiver `2.0 CPU / 768m`, Kafka `2.0 CPU / 1g`, Quarkus platform `3.37.1`, `git_dirty=false` | [`confirm`](../results/20260703-225123/summary.md) | Latest published `confirm` baseline. Rust led at 25949.22 req/s/core and 7282.62 raw req/s; Spring WebFlux ranked second by CPU-normalized result; Quarkus JVM ranked third. |
 | 2026-05-03 | `740d25a` | `confirm`, `http-only`, `enqueue` | 7 strict-compatible receiver lanes for `confirm`; 8 receiver lanes for `http-only` and `enqueue` | `100` VUs, `30s`, receiver `2.0 CPU / 768m`, Kafka `2.0 CPU / 1g` | [`confirm`](../results/20260503-003926/summary.md) · [`http-only`](../results/20260503-005939/summary.md) · [`enqueue`](../results/20260503-012856/summary.md) | Prior published baseline set. `confirm` is strict-1; `http-only` and `enqueue` are fixed-envelope. |
@@ -75,9 +80,9 @@ These runs are useful notes, not dashboard baselines. The trap is obvious: recen
    - modes
    - services included
    - workload and resource budget
-   - links to exact `summary.md` files
+   - links to the fixed-concurrency `summary.md` files or the public phase summary for a traffic surge
    - one short note about what changed
 5. Confirm `git_dirty=false` and the intended Quarkus platform version in `run-meta.txt` before treating the run as publishable.
-6. Add the exact result directory ID to [`site/src/data/published-snapshots.json`](../site/src/data/published-snapshots.json).
+6. Add the snapshot ID to [`site/src/data/published-snapshots.json`](../site/src/data/published-snapshots.json). For fixed concurrency use the result directory ID. For a surge use the UTC start time as `YYYYMMDD-HHMMSS` and add the matching phase summary to [`site-data.json`](../site/src/data/site-data.json).
 7. Refresh the committed dashboard data with `BENCHMARK_SITE_REFRESH_DATA=1 python3 scripts/build_benchmark_site.py`.
 8. Update the README snapshot only after the new run is the best current published baseline.

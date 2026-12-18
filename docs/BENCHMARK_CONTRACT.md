@@ -370,11 +370,11 @@ End-to-end sinker runs also support:
 
 - `SINKER_DLQ_ENABLED=true|false`
 
-## Level 4 reference workload
+## Traffic surge benchmark
 
-Use [Level 4](../QUICKSTART.md#performance-testing) to compare latency under an identical offered load. Use the standard throughput tests for the separate question of how many requests complete at fixed concurrency.
+Use the [traffic surge benchmark](../QUICKSTART.md#performance-testing) to compare latency and recovery under the same traffic schedule. The standard throughput tests measure how many requests complete at fixed concurrency.
 
-- Run all seven strict-1 receivers in `confirm` mode with one partition, one producer lane, `acks=1`, no intentional filtering and the default resource budgets. Level 4 requests 0 ms linger and 131,072 batch bytes. Go uses its 1 ns minimum approximation. KafkaJS lacks both shared controls. Inspect the reported settings for each client.
+- Run all seven strict-1 receivers in `confirm` mode with one partition, one producer lane, `acks=1`, no intentional filtering and the default resource budgets. The runner requests 0 ms linger and a batch size of 131,072 bytes. Go uses its 1 ns minimum approximation. KafkaJS lacks both shared controls. Inspect the reported settings for each client.
 - k6 uses 400 preallocated virtual users with no growth. Each 90-second window holds 3,000 requests/s for 45 seconds, ramps up for 5 seconds, holds 4,500/s for 10 seconds, ramps down for 5 seconds and holds 3,000/s for 25 seconds. This schedules 292,500 arrivals across the [eleven phases](../README.md#variable-traffic-and-recovery).
 - First calibrate against a temporary counting responder on the receiver host with one warm-up and one measurement. Use loopback locally or the same private network path as receiver traffic on [two AWS instances](AWS_LEVEL4.md). Verify independent request counts and require each phase within 1% of its planned volume.
 - Warm each receiver twice for 10 seconds at 3,000/s on the same process. Retain initial conditioning misses in `*-condition.json`. The second warm-up must achieve 2,970–3,030 requests/s for 9.9–10.1 seconds with full acceptance and no warnings or reported drops. Exclude both warm-ups from measured work.

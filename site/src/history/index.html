@@ -3,61 +3,113 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Benchmark History</title>
-    <meta
-      name="description"
-      content="Historical benchmark snapshots for the RTB Ingress Benchmark dashboard."
-    />
-    <link rel="icon" href="../assets/brand/rtb-ingress-icon.svg" type="image/svg+xml" />
+    <title>Benchmark history</title>
+    <meta name="description" content="Browse published RTB benchmark snapshots by delivery mode, workload and revision." />
+    <link rel="icon" href="../assets/brand/rtb-ingress-icon.svg?v=2" type="image/svg+xml" sizes="any" />
     <link rel="stylesheet" href="../assets/styles.css" />
+    <meta property="og:title" content="Benchmark history | RTB Ingress Benchmark" />
+    <meta property="og:description" content="Browse published RTB benchmark snapshots by delivery mode, workload and revision." />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://danieltse.org/rtb-ingress-benchmark/history/" />
+    <meta property="og:image" content="https://danieltse.org/rtb-ingress-benchmark/assets/brand/rtb-ingress-social-preview.png?v=2" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta property="og:image:alt" content="RTB Ingress Benchmark. Each of seven receivers gets the same 90-second schedule. The target rises from 3,000 to 4,500 requests per second and returns to 3,000." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content="https://danieltse.org/rtb-ingress-benchmark/assets/brand/rtb-ingress-social-preview.png?v=2" />
+    <meta name="twitter:image:alt" content="RTB Ingress Benchmark. Each of seven receivers gets the same 90-second schedule. The target rises from 3,000 to 4,500 requests per second and returns to 3,000." />
   </head>
-  <body data-page="history" data-data-path="../data/site-data.json">
-    <header class="site-header">
-      <div class="brand-block">
-        <a class="brand-lockup" href="../" aria-label="RTB Ingress Benchmark dashboard">
-          <img src="../assets/brand/rtb-ingress-icon.svg" alt="" />
-          <span>RTB Ingress Benchmark</span>
+  <body data-page="history">
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <div class="wrap masthead">
+        <a class="brand" href="../index.html">
+          <img src="../assets/brand/rtb-ingress-icon.svg" width="32" height="32" alt="" />
+          RTB Ingress Benchmark
         </a>
-        <h1>Benchmark History</h1>
-        <p class="lede">
-          Every published snapshot, with links back to the dashboard view and the benchmark docs.
-        </p>
+        <nav aria-label="Primary">
+          <a href="../index.html">Dashboard</a>
+          <a href="../history/index.html" aria-current="page">History</a>
+          <a href="../methodology/index.html">Methodology</a>
+        </nav>
+        <a class="github external" href="https://github.com/dtkmn/rtb-ingress-benchmark">GitHub</a>
       </div>
-      <nav class="top-nav">
-        <a href="../">Dashboard</a>
-        <a href="./">History</a>
-        <a href="../methodology/">Methodology</a>
-        <a href="https://github.com/dtkmn/rtb-ingress-benchmark">Repo</a>
-      </nav>
     </header>
 
-    <main class="page-shell">
-      <section class="panel context-panel" id="history-context"></section>
-      <section class="panel">
-        <div class="section-head">
-          <div>
-            <p class="eyebrow">Snapshot Archive</p>
-            <h2>Published snapshots</h2>
+    <main class="wrap" id="main">
+      <section class="intro">
+        <h1>Benchmark history</h1>
+        <p>These fixed-concurrency tests measure throughput. Compare receivers within the same snapshot. The <a href="../index.html#rankings">AWS surge results</a> measure latency at a scheduled request rate.</p>
+      </section>
+      <p id="status" role="status">Loading published snapshots…</p>
+      <noscript>Enable JavaScript to browse the published snapshots.</noscript>
+      <div id="results" hidden>
+        <section id="rankings" aria-labelledby="ranking-title">
+          <div class="heading">
+            <h2 id="ranking-title">Receiver rankings</h2>
+            <select id="snapshot-select" aria-label="Published snapshot"></select>
           </div>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table" id="history-table">
+          <div class="tools">
+            <div class="modes" role="group" aria-label="Delivery mode"></div>
+            <span id="workload"></span>
+          </div>
+          <label class="mobile-sort">Rank by <select id="metric-select"></select></label>
+          <table id="ranking-table" aria-label="Historical receiver rankings">
             <thead>
               <tr>
-                <th>Timestamp</th>
-                <th>Mode</th>
-                <th>Git</th>
-                <th>Top throughput</th>
-                <th>Workload</th>
-                <th>Links</th>
+                <th scope="col" aria-label="Rank">#</th>
+                <th scope="col">Receiver</th>
+                <th scope="col"><button data-sort="primary"></button></th>
+                <th scope="col"><button data-sort="req_s">Throughput</button></th>
+                <th scope="col"><button data-sort="p95">p95</button></th>
+                <th scope="col"><button data-sort="memory">Memory</button></th>
+                <th scope="col"><button data-sort="cpu">CPU</button></th>
               </tr>
             </thead>
             <tbody></tbody>
           </table>
-        </div>
-      </section>
+          <details id="snapshot-details">
+            <summary>Snapshot details</summary>
+            <div id="metadata"></div>
+            <div id="comparison"></div>
+          </details>
+        </section>
+        <section class="archive" aria-labelledby="archive-title">
+          <div class="heading">
+            <h2 id="archive-title">Snapshot archive</h2>
+            <span id="count" aria-live="polite"></span>
+          </div>
+          <div class="tools">
+            <div class="modes" role="group" aria-label="Filter by delivery mode"></div>
+          </div>
+          <div class="scroll" role="region" aria-label="Snapshot archive">
+            <table id="history-table">
+              <thead>
+                <tr>
+                  <th>Snapshot</th>
+                  <th>Mode</th>
+                  <th>Profile</th>
+                  <th>Receivers</th>
+                  <th>Throughput leader</th>
+                  <th>Throughput</th>
+                  <th>Revision</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <p>Choose a date to see the full rankings. The archive lists the highest raw throughput for each snapshot.
+            See the <a href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/docs/BENCHMARK_HISTORY.md">benchmark history</a>
+            for changes in how measurements were taken.</p>
+        </section>
+      </div>
     </main>
 
-    <script type="module" src="../assets/app.js"></script>
+    <footer class="wrap">
+      <strong>RTB Ingress Benchmark</strong>
+      <a class="external" href="https://github.com/dtkmn/rtb-ingress-benchmark">GitHub</a>
+    </footer>
+    <script src="../assets/app.js" defer></script>
   </body>
 </html>

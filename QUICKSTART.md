@@ -1,6 +1,6 @@
 # Quick Start Guide - Kafka KRaft Edition
 
-To run the Level 4 reference workload or the standard throughput benchmark, skip to [Performance Testing](#performance-testing). The manual stack below is optional.
+To run the traffic surge benchmark or the standard throughput benchmark, skip to [Performance Testing](#performance-testing). The manual stack below is optional.
 
 ## Prerequisites
 - Docker Engine 28+ with Docker Compose v2.17+ or a compatible Docker Desktop
@@ -135,13 +135,13 @@ COMPOSE_PROJECT_NAME=rtbsmoke BENCHMARK_SERVICES=go-receiver \
 
 Check that the run finishes and writes `results/<timestamp>/summary.md`. If you set `OUT_DIR`, choose a fresh directory for each run. Keep the full results directory private because it includes host details and container configurations.
 
-### 3. Run the Level 4 reference workload
+### 3. Run the traffic surge benchmark
 
 ```bash
 COMPOSE_PROJECT_NAME=rtblevel4 BENCHMARK_WORKLOAD=level4 scripts/run-benchmark-matrix.sh
 ```
 
-Level 4 runs all seven receivers in strict-1 Kafka confirm mode at **3,000 → 4,500 → 3,000 requests/s**. It requests zero Kafka linger. Leave the traffic and producer settings unset. For a functional check, add `REPEATS=1` before the script name. Use the default three measurements for comparisons.
+Each of the seven receivers gets the same 90-second traffic schedule in strict-1 Kafka confirm mode. The target rate is **3,000 → 4,500 → 3,000 requests/s**. The runner requests zero Kafka linger. Leave the traffic and producer settings unset. For a functional check, add `REPEATS=1` before the script name. Use the default three measurements for comparisons.
 
 If calibration fails, inspect `results/<timestamp>/calibration/` and check host load before retrying. Inspect `traffic.csv` for the [surge and recovery phases](README.md#variable-traffic-and-recovery) and `runs.csv` for measured totals. Check the command's exit status before using results. The local generator shares CPU with the workload, so compare results only with the same host arrangement.
 
