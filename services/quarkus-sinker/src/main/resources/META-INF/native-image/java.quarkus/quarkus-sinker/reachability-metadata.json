@@ -1,0 +1,16 @@
+{
+  "resources": [
+    { "glob": "linux/aarch64/libzstd-jni-*.so" },
+    { "glob": "linux/amd64/libzstd-jni-*.so" }
+  ],
+  "reflection": [
+    {
+      "type": "com.github.luben.zstd.ZstdInputStreamNoFinalizer",
+      "jniAccessible": true,
+      "fields": [
+        { "name": "srcPos" },
+        { "name": "dstPos" }
+      ]
+    }
+  ]
+}
