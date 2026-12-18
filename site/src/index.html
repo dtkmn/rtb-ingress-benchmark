@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>RTB Ingress Benchmark</title>
+    <link rel="canonical" href="https://danieltse.org/rtb-ingress-benchmark/" />
     <meta name="description" content="Compare peak latency, recovery and CPU efficiency across seven receivers during a 50% traffic surge on AWS." />
     <link rel="icon" href="assets/brand/rtb-ingress-icon.svg?v=2" type="image/svg+xml" sizes="any" />
     <link rel="stylesheet" href="assets/styles.css" />
@@ -82,31 +83,30 @@
             <a class="forward" href="history/index.html">View history</a>
           </div>
         </div>
-        <p id="status" role="status">Loading the AWS results…</p>
-        <noscript>Enable JavaScript to compare the AWS results.</noscript>
-        <div id="results" hidden>
+        <output id="status" hidden></output>
+        <div id="results">
           <div class="tools">
             <p>Three-run medians. Lower latency is better.</p>
-            <span id="outcomes"></span>
+            <span id="outcomes"><!-- surge-outcomes --></span>
           </div>
-          <label class="mobile-sort">Rank by <select id="metric-select"></select></label>
+          <label class="mobile-sort" hidden>Rank by <select id="metric-select"></select></label>
           <table id="ranking-table" aria-label="AWS surge results by receiver">
             <thead>
               <tr>
                 <th scope="col" aria-label="Rank">#</th>
                 <th scope="col">Receiver</th>
-                <th scope="col"><button data-sort="peak">Peak p99</button></th>
-                <th scope="col"><button data-sort="before">Before p99</button></th>
-                <th scope="col"><button data-sort="p95">Peak p95</button></th>
-                <th scope="col"><button data-sort="recovery">Recovery p99</button></th>
-                <th scope="col"><button data-sort="final">Final p99</button></th>
-                <th scope="col"><button data-sort="efficiency">Req/CPU s</button></th>
+                <th scope="col" aria-sort="ascending"><button data-sort="peak" disabled>Peak p99</button></th>
+                <th scope="col"><button data-sort="before" disabled>Before p99</button></th>
+                <th scope="col"><button data-sort="p95" disabled>Peak p95</button></th>
+                <th scope="col"><button data-sort="recovery" disabled>Recovery p99</button></th>
+                <th scope="col"><button data-sort="final" disabled>Final p99</button></th>
+                <th scope="col"><button data-sort="efficiency" disabled>Req/CPU s</button></th>
               </tr>
             </thead>
-            <tbody></tbody>
+            <tbody><!-- surge-rows --></tbody>
           </table>
           <p class="reading">Peak p99 shows the median and range across three runs per receiver. Higher requests per CPU second means greater efficiency.</p>
-          <details id="snapshot-details">
+          <details id="snapshot-details" hidden>
             <summary>How the AWS results were measured</summary>
             <div id="metadata"></div>
           </details>
@@ -118,6 +118,6 @@
       <strong>RTB Ingress Benchmark</strong>
       <a class="external" href="https://github.com/dtkmn/rtb-ingress-benchmark">GitHub</a>
     </footer>
-    <script src="assets/app.js" defer></script>
+    <script src="assets/app.js?v=2" defer></script>
   </body>
 </html>

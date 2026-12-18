@@ -117,6 +117,7 @@ function renderTable(snapshot, view) {
   selector.replaceChildren();
   for (const button of table.querySelectorAll("button")) {
     const key = button.dataset.sort;
+    button.disabled = false;
     selector.add(new Option(button.textContent, key));
     button.onclick = () => onSort(key, sort === key && !reversed);
     if (sort === key) {
@@ -321,9 +322,13 @@ function start(data) {
   renderView();
   window.addEventListener("popstate", renderView);
   query("#results").hidden = false;
+  query(".mobile-sort").hidden = false;
+  query("#snapshot-details").hidden = false;
   query("#status").hidden = true;
 }
 
 loadData().then(start).catch(error => {
-  query("#status").textContent = error.message;
+  const status = query("#status");
+  status.textContent = error.message;
+  status.hidden = false;
 });
