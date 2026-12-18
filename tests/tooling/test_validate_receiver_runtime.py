@@ -266,6 +266,22 @@ class RuntimeEvidenceTests(unittest.TestCase):
         snapshots[0]['producer']['controls']['linger_ms']['effective'] = 1000
         self.rejects(snapshots, container, 'SDK readback differs')
 
+    def test_zero_linger_requires_client_specific_evidence(self):
+        for service, status, applied, effective, bad, expected in (
+                ('go-receiver', 'unsupported', 1e-6, 1e-6, dict(status='applied', applied=0, effective=0), '1ns'),
+                ('node-receiver', 'unsupported', None, None, dict(effective=9), 'KafkaJS'),
+                ('spring-receiver', 'applied', 0, 0, dict(effective=None), 'SDK readback')):
+            with self.subTest(service=service):
+                snapshots, container = proof(service)
+                env = container[0]['Config']['Env']
+                env[env.index('BENCHMARK_KAFKA_LINGER_MS=10')] = 'BENCHMARK_KAFKA_LINGER_MS=0'
+                setting = snapshots[0]['producer']['controls']['linger_ms']
+                setting.update(requested=0, status=status, applied=applied, effective=effective)
+                result = self.check(snapshots, container, service=service)
+                self.assertTrue(result['passed'], result)
+                setting.update(bad)
+                self.rejects(snapshots, container, expected, service=service)
+
     def test_declared_sdk_readback_limit_is_retained(self):
         snapshots, container = proof('python-receiver')
         controls = snapshots[0]['producer']['controls']

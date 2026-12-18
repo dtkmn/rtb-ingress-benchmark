@@ -17,6 +17,232 @@ SPEC.loader.exec_module(collator)
 
 
 class MatrixEvidenceTests(unittest.TestCase):
+    def variable_matrix(self, root, scale=1, shortfall=1, timing=None, drops=0):
+        directory = self.matrix(root / "variable", "http-only")
+        rates = ",".join(str(r * scale) for r in (20, 50, 100, 150, 50, 20))
+        with (directory / "run-meta.txt").open("a") as meta:
+            meta.write(f"traffic_rates={rates}\nwarmup_rate={20 * scale}\n"
+                       "duration=90s\nrate=0\nvus=\npreallocated_vus=8\nmax_vus=8\n")
+        targets = [20, 50, 50, 100, 100, 150, 150, 50, 50, 20, 20]
+        starts = [300, 175, 500, 375, 1000, 625, 1500, 500, 500, 175, 200]
+        metrics = self.traffic_metrics(targets, starts, scale, shortfall, timing, drops)
+        for path in directory.glob("*-summary.json"):
+            path.write_text(json.dumps({"metrics": metrics}))
+        return directory, metrics
+
+    def traffic_metrics(self, targets, starts, scale, shortfall, timing, drops):
+        total = sum(starts) * scale - shortfall - drops
+        metrics = {"http_reqs": {"count": total, "rate": total / 90}, "iterations": {"count": total},
+                   "accepted_responses": {"count": total}, "traffic_starts": {"count": total},
+                   "dropped_iterations": {"count": drops}}
+        if timing is not None:
+            metrics["traffic_start_ms"] = timing
+        for index, (target, count) in enumerate(zip(targets, starts), 1):
+            tag = f"{{phase:{index}_{target * scale}}}"
+            count = count * scale - (shortfall + drops if index == 1 else 0)
+            metrics["traffic_starts" + tag] = {"count": count}
+            metrics["accepted_responses" + tag] = {"count": count}
+            metrics["valid_responses" + tag] = {"passes": count, "fails": 0}
+            metrics["http_503" + tag] = {"count": 0}
+            metrics["http_req_duration" + tag] = {"p(95)": index, "p(99)": index + 1}
+        return metrics
+
+    def level4(self, directory, service, shift_phase=1, shift=0):
+        calibration = service == "calibration"
+        (directory / "run-meta.txt").write_text(
+            f"services={service}\nrepeats=1\nworkload=level4\nwarmup_count={1 if calibration else 2}\n"
+            "traffic_rates=3000,3000,3000,4500,3000,3000\nwarmup_rate=3000\nwarmup_duration=10s\n"
+            "duration=90s\nrate=0\nvus=\npreallocated_vus=400\nmax_vus=400\n" +
+            ("delivery_mode=http-only\nkafka_enabled=false\n" if calibration else
+             "delivery_mode=confirm\nkafka_enabled=true\ncpu_method=counter-through-settlement\n"))
+        # Redistribute starts without changing the total volume or HTTP success rate.
+        starts = [45000, 15000, 30000, 15000, 30000, 18750, 45000, 18750, 30000, 15000, 30000]
+        starts[shift_phase - 1] -= shift
+        starts[0] += shift
+        measured = self.traffic_metrics([3000] * 5 + [4500] * 2 + [3000] * 4, starts, 1, 0,
+                                        {"min": 5, "max": 90000}, 0)
+        warm = {"http_reqs": {"count": 30000, "rate": 3000}, "accepted_responses": {"count": 30000},
+                "iterations": {"count": 30000}}
+        for name, m in (("warmup", warm), ("run-01-summary", measured)):
+            n = m["http_reqs"]["count"]
+            m.update(vus_max={"value": 400}, http_req_failed={"value": 0},
+                     checks={"passes": n, "fails": 0}, valid_responses={"passes": n, "fails": 0})
+            (directory / f"{service}-{name}.json").write_text(json.dumps({"metrics": m}))
+        return warm, measured
+
+    def test_level4_calibration_checks_ramps_and_warmup_without_docker(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("sys.argv", ["collate", "--calibration", tmp]):
+            directory = Path(tmp)
+            warm, _ = self.level4(directory, "calibration", 6, 187)
+            self.assertEqual(collator.main(), 0)
+            self.assertFalse((directory / "runs.csv").exists())
+            for field, value in (("http_reqs", {"count": 30000, "rate": 3030.1}),
+                                 ("http_reqs", {"count": 30000, "rate": 2970}),
+                                 ("dropped_iterations", {"count": 1}),
+                                 ("checks", {"passes": 29999, "fails": 1})):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "warm-up"):
+                    (directory / "calibration-warmup.json").write_text(json.dumps({"metrics": warm | {field: value}}))
+                    collator.validate_calibration(directory)
+            self.level4(directory, "calibration", 6, 188)
+            with self.assertRaisesRegex(ValueError, "phase 6"):
+                collator.validate_calibration(directory)
+
+    def test_level4_rejects_missed_peak_or_final_hold_and_filtering_with_phase_report(self):
+        for phase, shift in ((7, 451), (11, -301)):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                self.level4(directory, "go", phase, shift)
+                self.collate(directory, f"phase {phase}")
+                with (directory / "traffic.csv").open() as stream:
+                    self.assertEqual(len(list(csv.DictReader(stream))), 11)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            _, measured = self.level4(directory, "go")
+            measured["accepted_responses{phase:7_4500}"]["count"] -= 1
+            measured["accepted_responses"]["count"] -= 1
+            (directory / "go-run-01-summary.json").write_text(json.dumps({"metrics": measured}))
+            self.collate(directory, "filtering")
+
+    def test_level4_counts_both_settled_warmups_but_only_qualifies_the_second(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            warm, _ = self.level4(directory, "go", 6, 188)
+
+            def save(name, value):
+                (directory / f"{name}.json").write_text(json.dumps(value))
+
+            save("go-runtime", [{"runtime": {"pid": 1}}])
+            save("go-condition", {"metrics": {"accepted_responses": {"count": 29000},
+                                               "dropped_iterations": {"count": 1000}}})
+            for window, total in (("condition", 29000), ("run-00", 59000), ("run-01", 351500)):
+                save(f"go-{window}-settled", [dict(admission_candidates=total, admitted=total, client_succeeded=total,
+                                                   outstanding=0, outstanding_bytes=0, admission_undecided=0,
+                                                   preparation_count=0, admission_rejected=0, client_failed=0,
+                                                   abandoned_unknown=0, preparation_rejected=0)])
+            save("go-drain", {"passed": True, "aggregate_complete": True, "aggregate": {"client_succeeded": 351500}})
+            for component, target in (("receiver", "go"), ("kafka", "kafka")):
+                save(target + "-container-inspect", [{"Id": target}])
+                prefix = f"go-run-01-{component}"
+                (directory / f"{prefix}-stats.ndjson").write_text('{"CPUPerc":"50%","MemUsage":"1MiB / 2MiB","PIDs":"1"}')
+                for edge, time, cpu in (("start", "00:00", 0), ("end", "01:31", 10**9)):
+                    save(f"{prefix}-{edge}", {"id": target, "read": f"2026-01-01T00:{time}Z",
+                                              "cpu_stats": {"cpu_usage": {"total_usage": cpu}}})
+            with patch("sys.argv", ["collate", tmp]):
+                self.assertEqual(collator.main(), 0)
+            with (directory / "runs.csv").open() as stream:
+                self.assertEqual(next(csv.DictReader(stream))["admitted"], "292500")
+            self.assertFalse((directory / "summary.json").exists())
+            save("go-warmup", {"metrics": warm | {"dropped_iterations": {"count": 1}}})
+            self.collate(directory, "qualifying warm-up")
+            save("go-warmup", {"metrics": warm})
+            save("go-condition", {"metrics": {"accepted_responses": {"count": 28999}}})
+            self.collate(directory, "conditioning")
+
+    def test_variable_traffic_uses_observed_startup_only_for_bounded_shortfalls(self):
+        # At 2,000/s the first slot is 0.5 ms after scheduling starts. The 15k peak
+        # cannot be used to justify a larger deficit at the end of the window.
+        timing = {"min": 6, "max": 89999}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory, _ = self.variable_matrix(Path(tmp), 100, 12, timing)
+            with patch("sys.argv", ["collate", str(directory)]):
+                self.assertEqual(collator.main(), 0)
+            with (directory / "traffic.csv").open() as stream:
+                row = next(csv.DictReader(stream))
+            self.assertEqual(float(row["run_schedule_delta"]), -12)
+            self.assertEqual(float(row["run_shortfall_limit"]), 14)
+            self.assertEqual(int(row["run_first_start_ms"]), 6)
+            self.assertEqual(int(row["run_last_start_ms"]), 89999)
+
+        for gap, clock, drops, error in (
+            (15, timing, 0, "volume disagrees"),
+            (12, None, 0, "volume disagrees"),
+            (-1, timing, 0, "volume disagrees"),
+            (42, {"min": 1000, "max": 89999}, 0, "volume disagrees"),
+            (12, timing, 1, "dropped"),
+            (12, {"min": 6, "max": 89900}, 0, "window"),
+            (12, {"min": -6, "max": 89999}, 0, "traffic_start_ms"),
+            (12, {"min": 6}, 0, "traffic_start_ms"),
+        ):
+            with self.subTest(gap=gap, timing=clock, drops=drops), tempfile.TemporaryDirectory() as tmp:
+                directory, _ = self.variable_matrix(Path(tmp), 100, gap, clock, drops)
+                self.collate(directory, error)
+                self.assertFalse((directory / "runs.csv").exists())
+
+    def test_variable_traffic_requires_the_declared_timing_and_completed_iterations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory, metrics = self.variable_matrix(Path(tmp))
+            with (directory / "run-meta.txt").open("a") as meta:
+                meta.write("traffic_timing=traffic_start_ms\n")
+            self.collate(directory, "traffic_start_ms")
+            path = directory / "go-run-01-summary.json"
+            metrics["traffic_start_ms"] = {"min": 55, "max": 89950}
+            metrics["iterations"]["count"] -= 1
+            path.write_text(json.dumps({"metrics": metrics}))
+            self.collate(directory, "phase totals")
+            metrics["iterations"]["count"] += 1
+            metrics["traffic_start_ms"]["max"] = 60000
+            metrics["http_reqs"]["rate"] = metrics["http_reqs"]["count"] / 60
+            path.write_text(json.dumps({"metrics": metrics}))
+            self.collate(directory, "incomplete traffic window")
+
+    def test_variable_traffic_response_drain_cannot_extend_the_arrival_window(self):
+        for first, last, duration, error in (
+            (3, 91000, 91.5, "window"),
+            (89999, 89999, 90, "window"),
+            (3, 89999, 0, "http_reqs.rate"),
+            (3, 90001, 91.5, None),
+        ):
+            with self.subTest(first=first, last=last), tempfile.TemporaryDirectory() as tmp:
+                directory, metrics = self.variable_matrix(Path(tmp), 100, 5, {"min": 3, "max": 89999})
+                metrics["traffic_start_ms"] = {"min": first, "max": last}
+                metrics["http_reqs"]["rate"] = metrics["http_reqs"]["count"] / duration if duration else 0
+                (directory / "go-run-01-summary.json").write_text(json.dumps({"metrics": metrics}))
+                if error:
+                    self.collate(directory, error)
+                else:
+                    with patch("sys.argv", ["collate", str(directory)]):
+                        self.assertEqual(collator.main(), 0)
+
+    def test_slow_first_tick_does_not_grant_credit_at_the_peak_rate(self):
+        # The first 1/s tick is due after 1000 ms. Only 1 ms of clock error is
+        # available at the 2k/s final rate, plus the exclusive endpoint.
+        self.assertEqual(collator.schedule_shortfall_limit(100000, 1, 2000, 1000), 3)
+        self.assertEqual(collator.schedule_shortfall_limit(100000, 1, 2000, 2000), 41)
+        self.assertEqual(collator.schedule_shortfall_limit(100000.5, 1, 2000, 1000), 2.5)
+
+    def test_variable_traffic_reports_each_phase_without_ranking_or_hiding_drops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory, metrics = self.variable_matrix(Path(tmp))
+            with patch("sys.argv", ["collate-benchmark-results.py", str(directory)]):
+                self.assertEqual(collator.main(), 0)
+            self.assertFalse((directory / "summary.json").exists())
+            self.assertTrue((directory / "runs.csv").exists())
+            with (directory / "traffic.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), 44)
+            self.assertEqual([rows[10][k] for k in ("start_s", "end_s", "to_rps", "p95_ms")],
+                             ["80", "90", "20", "11.0"])
+            path = directory / "go-run-01-summary.json"
+            metrics["dropped_iterations"]["count"] = 1
+            path.write_text(json.dumps({"metrics": metrics}))
+            self.collate(directory, "dropped")
+            with (directory / "traffic.csv").open() as stream:
+                self.assertEqual(next(csv.DictReader(stream))["run_dropped_iterations"], "1")
+            metrics["dropped_iterations"]["count"] = 0
+            for name in ("http_reqs", "iterations", "traffic_starts", "accepted_responses"):
+                metrics[name]["count"] -= 1000
+            for name in ("traffic_starts", "accepted_responses"):
+                metrics[name + "{phase:7_150}"]["count"] -= 1000
+            metrics["valid_responses{phase:7_150}"]["passes"] -= 1000
+            metrics["http_reqs"]["rate"] = metrics["http_reqs"]["count"] / 90
+            path.write_text(json.dumps({"metrics": metrics}))
+            self.collate(directory, "volume disagrees")
+            with (directory / "traffic.csv").open() as stream:
+                self.assertEqual(float(next(csv.DictReader(stream))["run_schedule_delta"]), -1001)
+            del metrics["dropped_iterations"]
+            path.write_text(json.dumps({"metrics": metrics}))
+            self.collate(directory, "dropped_iterations")
+
     def matrix(self, directory, mode="confirm"):
         directory.mkdir()
         (directory / "run-meta.txt").write_text(

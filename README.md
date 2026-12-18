@@ -6,6 +6,8 @@
 
 A living benchmark harness for RTB-style ingress services across popular backend runtimes and frameworks.
 
+**[Run the Level 4 reference benchmark](QUICKSTART.md#performance-testing)** to compare how seven receivers handle the same surge from 3,000 to 4,500 requests/s and recover at 3,000/s. Each HTTP success waits for the Kafka leader's acknowledgement. The [standard commands](#run-the-benchmark-from-a-fresh-checkout) remain available for throughput testing.
+
 ## Published historical snapshots
 
 The July 2026 snapshots used the revisions and controls shown below, with average CPU use from periodic samples. The [current benchmark](QUICKSTART.md#performance-testing) defaults to `strict-1` in all three modes and measures CPU seconds from cumulative counters. Compare historical rankings only within each snapshot.
@@ -410,6 +412,26 @@ The runner builds local images, checks [receiver conformance](tests/conformance/
 
 The runner handles Kafka topic setup, receiver checks and result collation automatically. The [offline fixture checker](tests/conformance/README.md#check-the-fixtures-and-tools), [full-stack smoke test](QUICKSTART.md#automated-test), dependency checker and dashboard builder serve separate tasks.
 
+### Variable traffic and recovery
+
+After [setup](QUICKSTART.md#performance-testing), run the Level 4 reference workload. k6 schedules new requests independently of response times. The runner calibrates k6, checks conformance and gives each receiver two 10-second warm-ups followed by three 90-second measurements.
+
+```bash
+COMPOSE_PROJECT_NAME=rtblevel4 BENCHMARK_WORKLOAD=level4 scripts/run-benchmark-matrix.sh
+```
+
+Read `traffic.csv` by request start time. Compare the 10-second holds before the surge (35–45 s), at peak (50–60 s), during recovery (65–75 s) and at the end (80–90 s). Check actual starts/s, p95 and p99 latency, HTTP 503s and other errors. See the [Level 4 contract](docs/BENCHMARK_CONTRACT.md#level-4-reference-workload) for the acceptance checks and Kafka client differences.
+
+For a custom curve, omit `BENCHMARK_WORKLOAD` and supply six positive integer rates in `TRAFFIC_RATES`. k6 holds the first rate for 15 seconds, then ramps for 5 seconds and holds for 10 seconds per subsequent rate. Try `TRAFFIC_RATES=20,50,100,150,50,20 PREALLOCATED_VUS=64` for a small local exercise. The same custom settings work with `k6 run k6/load-test.js` against a running receiver. Leave `VUS`, `RATE`, `DURATION` and k6 executor overrides unset. The pool defaults to 400 virtual users. `MAX_VUS` defaults to `PREALLOCATED_VUS`.
+
+Read the `run_` columns **once per window**. Each phase repeats them.
+
+- `run_dropped_iterations` counts attempts k6 could not start. Any drop fails the run. Check generator headroom and response times before attributing drops to the receiver.
+- `run_schedule_delta` is starts plus drops minus the volume planned across all holds and ramps. A positive delta fails. A negative delta must fit within `run_shortfall_limit`.
+- `run_first_start_ms` and `run_last_start_ms` measure elapsed time from scenario start. k6 can spend time activating virtual users before it schedules arrivals. The limit subtracts the first arrival interval from the first start time, allows 1 ms for clock precision and caps the delay at 20 ms. It uses the **final** rate and accounts for rounding at the deadline. Older summaries without timing data retain a one-start shortfall limit.
+
+The timing allowance never excuses a dropped, unfinished or failed request. Check that traffic reached the end of the final hold. The phase report remains available when the matrix reaches collation. Successful runs also write `runs.csv`. Variable traffic measures responses to a specified load and produces no capacity ranking or dashboard snapshot. Omit both `BENCHMARK_WORKLOAD` and `TRAFFIC_RATES` to return to the standard benchmark.
+
 ### Other delivery modes and resource settings
 
 Use `BENCHMARK_PRESET=custom` for the historical `fixed-envelope` profile. This example includes Spring virtual threads and explicitly sets the custom `enqueue` default of `acks=0`. The client can then report success without a broker acknowledgement.
@@ -489,11 +511,11 @@ The local Kafka broker is now more explicit too:
 
 This is still a single-broker local stack, so it is not true high availability. Real durability improvements require a multi-broker cluster with replication factor greater than `1`.
 
-Each matrix run now produces collated artifacts under `results/<timestamp>/`, including `runs.csv`, `summary.csv`, `summary.md`, `summary.json`, and `mode-comparison.csv` when a compatible opposite-mode run is available.
+Standard matrix runs produce collated artifacts under `results/<timestamp>/`, including `runs.csv`, `summary.csv`, `summary.md`, `summary.json`, and `mode-comparison.csv` when a compatible opposite-mode run is available.
 
 ### Read the results
 
-Open `results/<timestamp>/summary.md` and review each repeat in `runs.csv`. Check failed and filtered requests, dropped iterations and p95/p99 latency before comparing throughput. Read accepted HTTP responses, local admissions and Kafka client completions separately, especially in `enqueue` mode.
+For [variable traffic](#variable-traffic-and-recovery), open `traffic.csv`. For a standard run, open `results/<timestamp>/summary.md` and review each repeat in `runs.csv`. Check failed and filtered requests, dropped iterations and p95/p99 latency before comparing throughput. Read accepted HTTP responses, local admissions and Kafka client completions separately, especially in `enqueue` mode.
 
 The runner divides the HTTP request count by CPU seconds from cumulative Docker counters for the receiver and, in Kafka modes, the broker. The CPU measurement starts after warmup and includes the time spent finishing outstanding work after k6 stops. Compare runs with matching workloads and controls. See the [benchmark contract](docs/BENCHMARK_CONTRACT.md) for details.
 

@@ -9,8 +9,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def render(*targets, profile=None):
+def render(*targets, profile=None, benchmark=False):
     command = ['docker', 'compose', '--env-file', os.devnull, '-f', 'docker-compose.yml']
+    if benchmark:
+        command.extend(['-f', 'docker-compose.benchmark.yml'])
     if profile:
         command.extend(['--profile', profile])
     # Keep the developer's .env, enabled profiles and credentials out of the model.
@@ -20,6 +22,15 @@ def render(*targets, profile=None):
 
 
 class ComposeDefaults(unittest.TestCase):
+    def test_benchmark_only_changes_kafka_startup_and_health_probe(self):
+        normal = render(profile='*')['services']
+        benchmark = render(profile='*', benchmark=True)['services']
+        kafka = normal['kafka']
+        self.assertIn('kafka-broker-api-versions', kafka['healthcheck']['test'])
+        kafka['command'] = ['/etc/confluent/docker/run']
+        kafka['healthcheck']['test'] = ['CMD', 'bash', '-c', 'exec 3<>/dev/tcp/127.0.0.1/9092']
+        self.assertEqual(normal, benchmark)
+
     def test_kafka_receives_docker_stop_directly(self):
         startup = render('kafka')['services']['kafka']['command'][-1]
         # A background broker behind a waiting shell needed SIGKILL on shutdown.

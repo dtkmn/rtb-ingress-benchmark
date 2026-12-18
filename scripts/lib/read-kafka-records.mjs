@@ -64,7 +64,8 @@ async function read() {
     await new Promise((resolve) => setTimeout(resolve, 50));
     checkActive();
   }
-  if (count === 0) {
+  // Large benchmark windows need the aggregate log end, without consuming the topic.
+  if (count === 0 || args['--offsets-only'] === 'true') {
     return;
   } else {
     consumerStarted = true;
@@ -110,5 +111,6 @@ if (crashEvidence && !failure) {
   failure.consumer_evidence = crashEvidence;
 }
 writeFileSync(args['--output'], JSON.stringify({ topic, expected_records: count, observer_policy: observerPolicy,
+  ...(args['--offsets-only'] === 'true' && { offsets_only: true }),
   broker_offsets: offsets, records, ...(failure ? { error: errorEvidence(failure), consumer_evidence: crashEvidence } : {}) }, null, 2) + '\n');
 if (failure) throw failure;

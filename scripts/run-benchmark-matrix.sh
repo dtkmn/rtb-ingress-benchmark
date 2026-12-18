@@ -109,9 +109,39 @@ if [[ "${BENCHMARK_CONFORMANCE:-0}" != "0" ]]; then
   fail_guardrail "conformance fault adapters must be disabled for comparative benchmark runs"
 fi
 WARMUP_DURATION="${WARMUP_DURATION:-10s}"
-DURATION="${DURATION:-30s}"
-VUS="${VUS:-100}"
 RATE="${RATE:-0}"
+TRAFFIC_RATES="${TRAFFIC_RATES:-}"
+BENCHMARK_WORKLOAD="${BENCHMARK_WORKLOAD:-standard}"
+case "$BENCHMARK_WORKLOAD" in
+  standard) ;;
+  level4)
+    level4_rates=3000,3000,3000,4500,3000,3000
+    TRAFFIC_RATES="${TRAFFIC_RATES:-$level4_rates}"
+    BENCHMARK_KAFKA_LINGER_MS="${BENCHMARK_KAFKA_LINGER_MS:-0}"
+    export K6_NO_USAGE_REPORT=true
+    ;;
+  *) fail_guardrail "Unknown BENCHMARK_WORKLOAD=$BENCHMARK_WORKLOAD; expected standard or level4" ;;
+esac
+warmup_rate="$RATE"
+if [[ -n "$TRAFFIC_RATES" ]]; then
+  [[ "$TRAFFIC_RATES" =~ ^[1-9][0-9]{0,8}(,[1-9][0-9]{0,8}){5}$ ]] \
+    || fail_guardrail "TRAFFIC_RATES requires six comma-separated positive integer rates"
+  [[ -z "${VUS:-}" && "$RATE" == 0 && "${DURATION:-90s}" == 90s ]] \
+    || fail_guardrail "TRAFFIC_RATES uses 90s. Leave VUS and RATE unset"
+  for override in K6_VUS K6_DURATION K6_STAGES K6_ITERATIONS K6_RPS K6_EXECUTION_SEGMENT; do
+    [[ -z "${!override:-}" ]] || fail_guardrail "Unset $override when using TRAFFIC_RATES"
+  done
+  VUS=""
+  DURATION=90s
+  warmup_rate="${TRAFFIC_RATES%%,*}"
+  export PREALLOCATED_VUS="${PREALLOCATED_VUS:-400}"
+  export MAX_VUS="${MAX_VUS:-$PREALLOCATED_VUS}"
+  [[ "$PREALLOCATED_VUS" =~ ^[1-9][0-9]{0,8}$ && "$MAX_VUS" =~ ^[1-9][0-9]{0,8}$ && "$MAX_VUS" -ge "$PREALLOCATED_VUS" ]] \
+    || fail_guardrail "Require positive integer PREALLOCATED_VUS <= MAX_VUS"
+else
+  DURATION="${DURATION:-30s}"
+  VUS="${VUS:-100}"
+fi
 LMT_PERCENT="${LMT_PERCENT:-0}"
 BLOCKED_IP_PERCENT="${BLOCKED_IP_PERCENT:-0}"
 BENCHMARK_RECEIVER_CPUSET="${BENCHMARK_RECEIVER_CPUSET:-}"
@@ -270,6 +300,22 @@ validate_profile() {
 
 validate_service_set
 validate_profile
+if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+  require_value BENCHMARK_PRESET "$BENCHMARK_PRESET" strict-1 level4
+  require_value BENCHMARK_DELIVERY_MODE "$DELIVERY_MODE" confirm level4
+  require_value BENCHMARK_KAFKA_LINGER_MS "$BENCHMARK_KAFKA_LINGER_MS" 0 level4
+  require_value BENCHMARK_KAFKA_BATCH_BYTES "$BENCHMARK_KAFKA_BATCH_BYTES" 131072 level4
+  require_value TRAFFIC_RATES "$TRAFFIC_RATES" "$level4_rates" level4
+  require_value WARMUP_DURATION "$WARMUP_DURATION" 10s level4
+  require_value PREALLOCATED_VUS "$PREALLOCATED_VUS" 400 level4
+  require_value MAX_VUS "$MAX_VUS" 400 level4
+  require_value BENCHMARK_RECEIVER_CPUS "${BENCHMARK_RECEIVER_CPUS:-2.0}" 2.0 level4
+  require_value BENCHMARK_RECEIVER_MEMORY "${BENCHMARK_RECEIVER_MEMORY:-768m}" 768m level4
+  require_value BENCHMARK_KAFKA_CPUS "${BENCHMARK_KAFKA_CPUS:-2.0}" 2.0 level4
+  require_value BENCHMARK_KAFKA_MEMORY "${BENCHMARK_KAFKA_MEMORY:-1g}" 1g level4
+  command -v node >/dev/null || fail_guardrail "Level 4 calibration requires Node.js"
+  node --check k6/calibrate.mjs
+fi
 
 QUARKUS_RECEIVER_PLATFORM_VERSION=""
 QUARKUS_SINKER_PLATFORM_VERSION=""
@@ -290,6 +336,28 @@ for tool in curl docker k6; do
   command -v "$tool" >/dev/null || fail_guardrail "$tool is required on the benchmark host"
 done
 
+benchmark_uses_kafka() {
+  [[ "$DELIVERY_MODE" != "http-only" ]]
+}
+
+use_benchmark_compose() {
+  benchmark_uses_kafka || return 0
+  local files="${COMPOSE_FILE:-docker-compose.yml}" separator="${COMPOSE_PATH_SEPARATOR:-:}" override
+  # An explicit file list disables Compose's automatic override discovery.
+  if [[ -z "${COMPOSE_FILE:-}" ]]; then
+    if [[ -f .env ]] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?COMPOSE_(FILE|PATH_SEPARATOR)[[:space:]]*=' .env; then
+      fail_guardrail "Export COMPOSE_FILE and its separator in the shell to preserve your .env Compose file list"
+    fi
+    for override in compose.override.yaml compose.override.yml docker-compose.override.yml docker-compose.override.yaml; do
+      if [[ -f "$override" ]]; then
+        files+="$separator$override"
+        break
+      fi
+    done
+  fi
+  export COMPOSE_FILE="$files${separator}docker-compose.benchmark.yml"
+}
+
 gate_args=(--services "${SERVICES[@]}")
 if [[ -n "$BENCHMARK_CONFORMANCE_REPORT" ]]; then
   gate_args+=(--verify-report "$BENCHMARK_CONFORMANCE_REPORT")
@@ -299,12 +367,19 @@ else
 fi
 
 if [[ "$BENCHMARK_VALIDATE_ONLY" == "1" ]]; then
+  use_benchmark_compose
   python3 -m scripts.lib.run_conformance_gate --check-inputs "${gate_args[@]}"
+  if [[ -n "$TRAFFIC_RATES" ]]; then
+    echo "Variable traffic: $TRAFFIC_RATES req/s over $DURATION, VUs $PREALLOCATED_VUS to $MAX_VUS"
+  fi
+  if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+    echo "Level 4: calibration, two 10s warm-ups at $warmup_rate req/s, $REPEATS measured runs, linger=0ms requested"
+  fi
   echo "Benchmark configuration valid: preset=$BENCHMARK_PRESET fairness_profile=$BENCHMARK_FAIRNESS_PROFILE delivery_mode=$DELIVERY_MODE acks=$BENCHMARK_KAFKA_ACKS services=${SERVICES[*]}"
   exit 0
 fi
 
-if [[ -e "$OUT_DIR/run-meta.txt" || -e "$OUT_DIR/summary.json" ]]; then
+if [[ -e "$OUT_DIR/run-meta.txt" || -e "$OUT_DIR/summary.json" || -e "$OUT_DIR/traffic.csv" ]]; then
   fail_guardrail "Previous benchmark output exists in $OUT_DIR. Choose a fresh OUT_DIR to keep the runs separate."
 fi
 docker_host="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
@@ -320,10 +395,6 @@ cleanup() {
 
 container_id_for() {
   docker compose ps -q "$1"
-}
-
-benchmark_uses_kafka() {
-  [[ "$DELIVERY_MODE" != "http-only" ]]
 }
 
 wait_for_compose_health() {
@@ -401,25 +472,23 @@ wait_for_receiver_ready() {
   return 1
 }
 
-wait_for_kafka_topic() {
-  local topic="$1"
-  local deadline=$((SECONDS + 180))
+kafka_admin() {
+  python3 - "$@" <<'PY'
+import subprocess
+import sys
 
-  while (( SECONDS < deadline )); do
-    if docker compose exec -T kafka kafka-topics --bootstrap-server localhost:9092 --list 2>/dev/null | grep -Fxq -- "$topic"; then
-      return 0
-    fi
-    sleep 2
-  done
-
-  echo "Timed out waiting for Kafka topic $topic" >&2
-  docker compose logs kafka >&2 || true
-  return 1
+try:
+    result = subprocess.run(['docker', 'compose', 'exec', '-T', 'kafka', *sys.argv[1:]],
+                            stdin=subprocess.DEVNULL, timeout=180)
+except subprocess.TimeoutExpired:
+    sys.exit(f"Timed out running {sys.argv[1]} on Kafka")
+sys.exit(result.returncode)
+PY
 }
 
 validate_kafka_topic_guardrails() {
   local actual_partitions
-  docker compose exec -T kafka kafka-topics --bootstrap-server localhost:9092 \
+  kafka_admin kafka-topics --bootstrap-server localhost:9092 \
     --describe --topic "$BENCHMARK_KAFKA_TOPIC" >"$OUT_DIR/kafka-topic-describe.txt"
   actual_partitions="$(awk -F'PartitionCount:' 'NF > 1 { split($2, parts, " "); print parts[1]; exit }' "$OUT_DIR/kafka-topic-describe.txt")"
   if [[ -z "$actual_partitions" ]]; then
@@ -427,6 +496,11 @@ validate_kafka_topic_guardrails() {
   fi
 
   require_value "Kafka topic $BENCHMARK_KAFKA_TOPIC partition count" "$actual_partitions" "$BENCHMARK_KAFKA_TOPIC_PARTITIONS" "effective topic configuration must match the declared profile"
+}
+
+check_level4_offsets() {
+  node scripts/lib/read-kafka-records.mjs --bootstrap localhost:9092 --topic "$BENCHMARK_KAFKA_TOPIC" \
+    --offsets-only true --count "$1" --output "$OUT_DIR/kafka-offsets-$2.json"
 }
 
 service_url() {
@@ -494,7 +568,10 @@ try:
     if expected != actual:
         raise ValueError(f"actual timed container image {actual} differs from approved image {expected}")
     env = inspected[0]["Config"]["Env"]
-    for key in ("BENCHMARK_DELIVERY_MODE", "BENCHMARK_KAFKA_ACKS"):
+    keys = ["BENCHMARK_DELIVERY_MODE", "BENCHMARK_KAFKA_ACKS"]
+    if os.environ.get("BENCHMARK_WORKLOAD") == "level4":
+        keys.extend(["BENCHMARK_KAFKA_LINGER_MS", "BENCHMARK_KAFKA_BATCH_BYTES"])
+    for key in keys:
         if key == "BENCHMARK_KAFKA_ACKS" and os.environ["BENCHMARK_DELIVERY_MODE"] == "http-only":
             continue
         if f"{key}={os.environ[key]}" not in env:
@@ -636,6 +713,26 @@ kafka_cpus=${BENCHMARK_KAFKA_CPUS:-2.0}
 kafka_memory=${BENCHMARK_KAFKA_MEMORY:-1g}
 kafka_cpuset=${BENCHMARK_KAFKA_CPUSET:-}
 EOF
+if [[ -n "$TRAFFIC_RATES" ]]; then
+  cat >>"$OUT_DIR/run-meta.txt" <<EOF
+traffic_rates=$TRAFFIC_RATES
+traffic_timing=traffic_start_ms
+warmup_rate=$warmup_rate
+preallocated_vus=$PREALLOCATED_VUS
+max_vus=$MAX_VUS
+EOF
+fi
+if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+  printf 'workload=level4\nwarmup_count=2\n' >>"$OUT_DIR/run-meta.txt"
+  echo "==> calibrating Level 4 against a local counting responder"
+  calibration="$OUT_DIR/calibration"
+  mkdir "$calibration"
+  grep -E '^(workload|duration|rate|vus|warmup_duration|warmup_rate|traffic_rates|traffic_timing|preallocated_vus|max_vus)=' \
+    "$OUT_DIR/run-meta.txt" >"$calibration/run-meta.txt"
+  printf 'services=calibration\nrepeats=1\ndelivery_mode=http-only\nkafka_enabled=false\nwarmup_count=1\n' >>"$calibration/run-meta.txt"
+  env -u GOMAXPROCS TRAFFIC_RATES="$TRAFFIC_RATES" node k6/calibrate.mjs "$calibration"
+  python3 scripts/collate-benchmark-results.py --calibration "$calibration"
+fi
 
 if ! python3 -m scripts.lib.run_conformance_gate "${gate_args[@]}"; then
   if [[ -n "$BENCHMARK_CONFORMANCE_REPORT" ]]; then
@@ -644,26 +741,32 @@ if ! python3 -m scripts.lib.run_conformance_gate "${gate_args[@]}"; then
   fail_guardrail "required built-image conformance failed; timed work has not started; see $OUT_DIR/conformance"
 fi
 
+use_benchmark_compose
 trap cleanup EXIT
 if benchmark_uses_kafka; then
   docker compose up -d kafka
   wait_for_compose_health kafka
-  wait_for_kafka_topic "$BENCHMARK_KAFKA_TOPIC"
+  # The helper checks protocol readiness and finishes configuring both topics.
+  kafka_admin /scripts/create-kafka-topics.sh >"$OUT_DIR/kafka-topic-setup.txt"
   validate_kafka_topic_guardrails
   apply_cpuset_if_requested kafka "$BENCHMARK_KAFKA_CPUSET"
   capture_container_inspect kafka
   kafka_container_id="$(container_id_for kafka)"
+  if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+    # Compose overrides can differ from the shell settings checked above.
+    kafka_limits="$(docker inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$kafka_container_id")"
+    [[ "$kafka_limits" == '2000000000 1073741824' ]] || fail_guardrail "Level 4 requires Kafka at 2 CPUs and 1 GiB"
+    check_level4_offsets 0 before
+    kafka_started_at="$(docker inspect --format '{{.State.StartedAt}}' "$kafka_container_id")"
+  fi
 fi
 
+threshold_status=0
 for service in "${SERVICES[@]}"; do
   base_url="$(service_url "$service")"
 
   echo "==> benchmarking $service at $base_url"
-  if benchmark_uses_kafka; then
-    docker compose up -d "$service"
-  else
-    docker compose up -d --no-deps "$service"
-  fi
+  docker compose up -d --no-deps "$service"
   wait_for_receiver_ready "$service" "$base_url"
   apply_cpuset_if_requested "$service" "$BENCHMARK_RECEIVER_CPUSET"
   capture_container_inspect "$service"
@@ -677,11 +780,31 @@ for service in "${SERVICES[@]}"; do
   receiver_started_at="$(docker inspect --format '{{.State.StartedAt}}' "$receiver_container_id")"
   curl --fail --silent --show-error --max-time 5 "$base_url/benchmark/state" >"$OUT_DIR/$service-initial-routed-state.json"
 
-  # k6 also runs on Go. Keep the receiver's scheduler limit out of both k6 processes.
+  # Level 4 keeps cold-start misses visible and qualifies the second window.
+  # Both warm-ups and every measurement use this same receiver process.
   if [[ "$WARMUP_DURATION" != "0s" ]]; then
-    BASE_URL="$base_url" DURATION="$WARMUP_DURATION" VUS="$VUS" RATE="$RATE" \
-      LMT_PERCENT="$LMT_PERCENT" BLOCKED_IP_PERCENT="$BLOCKED_IP_PERCENT" \
-      env -u GOMAXPROCS k6 run --quiet --summary-export "$OUT_DIR/$service-warmup.json" k6/load-test.js >/dev/null
+    warmups=(warmup)
+    warmup_options=(--quiet)
+    if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+      warmups=(condition warmup)
+      warmup_options=(--address '')
+    fi
+    for step in "${warmups[@]}"; do
+      prefix="$OUT_DIR/$service-$step"
+      status=0
+      BASE_URL="$base_url" DURATION="$WARMUP_DURATION" VUS="$VUS" RATE="$warmup_rate" TRAFFIC_RATES="" \
+        LMT_PERCENT="$LMT_PERCENT" BLOCKED_IP_PERCENT="$BLOCKED_IP_PERCENT" \
+        env -u GOMAXPROCS k6 run "${warmup_options[@]}" --summary-export "$prefix.json" k6/load-test.js >"$prefix.log" 2>&1 || status=$?
+      if (( status != 0 && status != 99 )); then cat "$prefix.log" >&2; exit "$status"; fi
+      if [[ "$step" == condition ]]; then
+        capture_settled "$prefix-settled.json"
+      elif [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+        if (( status != 0 )) || grep -Eq 'level=(warning|error)|[1-9][0-9]* interrupted iterations' "$prefix.log"; then
+          echo "$service qualifying warm-up missed its target. See $prefix.log" >&2
+          threshold_status=99
+        fi
+      elif (( status != 0 )); then cat "$prefix.log" >&2; exit "$status"; fi
+    done
   fi
   capture_settled "$OUT_DIR/$service-run-00-settled.json"
 
@@ -697,11 +820,19 @@ for service in "${SERVICES[@]}"; do
     capture_cpu "$receiver_container_id" "$prefix-receiver-start.json"
 
     status=0
-    BASE_URL="$base_url" DURATION="$DURATION" VUS="$VUS" RATE="$RATE" \
+    BASE_URL="$base_url" DURATION="$DURATION" VUS="$VUS" RATE="$RATE" TRAFFIC_RATES="$TRAFFIC_RATES" \
       LMT_PERCENT="$LMT_PERCENT" BLOCKED_IP_PERCENT="$BLOCKED_IP_PERCENT" \
-      env -u GOMAXPROCS k6 run --summary-export "$prefix-summary.json" k6/load-test.js \
+      env -u GOMAXPROCS k6 run --summary-export "$prefix-summary.json" k6/load-test.js 2>&1 \
       | tee "$prefix.txt" || status=$?
 
+    if [[ "$BENCHMARK_WORKLOAD" == level4 ]] && grep -Eq 'level=(warning|error)|[1-9][0-9]* interrupted iterations' "$prefix.txt"; then
+      threshold_status=99
+    fi
+    # k6 finished but thresholds failed. Keep the recovery data and fail after collation.
+    if [[ -n "$TRAFFIC_RATES" && "$status" == 99 ]]; then
+      threshold_status=$status
+      status=0
+    fi
     if (( status == 0 )); then
       capture_settled "$prefix-settled.json"
       capture_cpu "$receiver_container_id" "$prefix-receiver-end.json"
@@ -715,6 +846,11 @@ for service in "${SERVICES[@]}"; do
     fi
   done
 
+  if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+    [[ "$(docker inspect --format '{{.State.StartedAt}}' "$receiver_container_id")" == "$receiver_started_at" &&
+       "$(docker inspect --format '{{.State.StartedAt}}' "$kafka_container_id")" == "$kafka_started_at" ]] ||
+      fail_guardrail "$service or Kafka restarted during Level 4"
+  fi
   docker compose stop "$service" >/dev/null
   docker compose logs --no-color --since "$receiver_started_at" "$service" >"$OUT_DIR/$service-drain.log"
   if ! python3 -m scripts.lib.validate_receiver_drain "$OUT_DIR/$service-drain.log" \
@@ -723,6 +859,24 @@ for service in "${SERVICES[@]}"; do
   fi
 done
 
+if benchmark_uses_kafka; then
+  kafka_admin kafka-broker-api-versions --bootstrap-server localhost:9092 >"$OUT_DIR/kafka-broker-after.txt"
+  if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+    delivered="$(python3 - "$OUT_DIR" "${SERVICES[@]}" <<'PY'
+import json, sys
+from pathlib import Path
+print(sum(json.loads((Path(sys.argv[1]) / f"{s}-drain.json").read_text())["aggregate"]["client_succeeded"]
+          for s in sys.argv[2:]))
+PY
+)"
+    check_level4_offsets "$delivered" after
+  fi
+fi
+
 python3 scripts/collate-benchmark-results.py "$OUT_DIR"
 
+if (( threshold_status != 0 )); then
+  echo "Variable traffic missed k6 thresholds. Inspect $OUT_DIR/traffic.csv" >&2
+  exit "$threshold_status"
+fi
 echo "Benchmark results written to $OUT_DIR"

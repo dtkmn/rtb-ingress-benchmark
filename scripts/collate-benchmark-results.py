@@ -280,9 +280,10 @@ def cpu_window(prefix: Path, container_id: str) -> dict[str, float]:
     return {"cpu_seconds": seconds, "cpu_window_seconds": elapsed, "cpu_avg_pct": 100 * seconds / elapsed}
 
 
-def settled_counts(directory: Path, service: str, run: int) -> dict:
+def settled_counts(directory: Path, service: str, run: int | str) -> dict:
     """Read one settled observation per process. Shared registries omit the PID."""
-    states = json.loads((directory / f"{service}-run-{run:02d}-settled.json").read_text())
+    window = f"run-{run:02d}" if isinstance(run, int) else run
+    states = json.loads((directory / f"{service}-{window}-settled.json").read_text())
     runtime = json.loads((directory / f"{service}-runtime.json").read_text())
     pids = [worker["runtime"]["pid"] for worker in runtime]
     if len(pids) == 1 and service not in ("python-receiver", "node-receiver"):
@@ -394,6 +395,163 @@ def dropped_iterations(metrics: dict) -> int | None:
     return int(count) if count is not None else None
 
 
+def schedule_shortfall_limit(planned: float, initial_rate: int, final_rate: int, first_ms: int) -> float:
+    # k6 starts the scenario clock before activating VUs, then schedules its first
+    # iteration one interarrival later. Allow 1 ms for clock resolution. Never
+    # credit more than 20 ms (0.2% of the final hold), even after a long stall.
+    startup_ms = min(20, max(0, first_ms - 1000 / initial_rate + 1))
+    # The deadline can exclude the arrival exactly at the endpoint. A ramp can
+    # also give a fractional nominal volume, so round the remaining volume once.
+    minimum = math.ceil(planned - startup_ms * final_rate / 1000) - 1
+    return planned - minimum
+
+
+def traffic_rows(directory: Path, meta: dict[str, str]) -> list[dict]:
+    """Group by request start. Dropped iterations never enter a k6 VU, so only report them per run."""
+    if (not re.fullmatch(r"[1-9]\d{0,8}(,[1-9]\d{0,8}){5}", meta["traffic_rates"])
+            or meta["duration"] != "90s" or meta["rate"] != "0" or meta["vus"]
+            or meta["warmup_rate"] != meta["traffic_rates"].split(",")[0]
+            or not 0 < int(meta["preallocated_vus"]) <= int(meta["max_vus"])):
+        raise ValueError("Invalid variable traffic settings in run-meta.txt")
+    rates = [int(rate) for rate in meta["traffic_rates"].split(",")]
+    phases = [(15, rates[0], rates[0])]
+    for previous, target in zip(rates, rates[1:]):
+        phases.extend([(5, previous, target), (10, target, target)])
+    planned = sum(seconds * (initial + target) / 2 for seconds, initial, target in phases)
+
+    rows = []
+    for service, run, metrics in run_metrics(directory, meta):
+        def count(metric, key="count"):
+            value = metric_value(metrics, metric, key, math.nan)
+            if not value.is_integer() or value < 0:
+                raise ValueError(f"{service} run {run} missing or invalid {metric}.{key}")
+            return int(value)
+
+        dropped = count("dropped_iterations")
+        starts = count("traffic_starts")
+        schedule_delta = starts + dropped - planned
+        first_ms = last_ms = None
+        shortfall_limit = 1  # Older summaries have no timing evidence for additional credit.
+        if "traffic_start_ms" in metrics or "traffic_timing" in meta or meta.get("workload") == "level4":
+            first_ms = count("traffic_start_ms", "min")
+            last_ms = count("traffic_start_ms", "max")
+            # k6's HTTP rate covers the entire run, including graceful completion.
+            http_rate = metric_value(metrics, "http_reqs", "rate")
+            if http_rate <= 0:
+                raise ValueError(f"{service} run {run} invalid http_reqs.rate")
+            elapsed_ms = 1000 * count("http_reqs") / http_rate
+            if first_ms > last_ms or last_ms > elapsed_ms + 1:
+                raise ValueError(f"{service} run {run} invalid traffic_start_ms range")
+            if elapsed_ms + 1 < 90_000:
+                raise ValueError(f"{service} run {run} incomplete traffic window")
+            shortfall_limit = schedule_shortfall_limit(planned, rates[0], rates[-1], first_ms)
+        start = 0
+        for index, (seconds, initial, target) in enumerate(phases, 1):
+            tag = f"{{phase:{index}_{target}}}"
+            started = count("traffic_starts" + tag)
+            valid = count("valid_responses" + tag, "passes")
+            errors = count("valid_responses" + tag, "fails")
+            accepted = count("accepted_responses" + tag)
+            unavailable = count("http_503" + tag)
+            if accepted > valid or unavailable > errors or valid + errors > started:
+                raise ValueError(f"{service} run {run} inconsistent response counts for {tag}")
+            row = dict(service=service, run=run, phase=index, start_s=start, end_s=start + seconds,
+                       from_rps=initial, to_rps=target, started=started, started_rps=started / seconds,
+                       http_200=accepted, http_204=valid - accepted, http_503=unavailable,
+                       other_errors=errors - unavailable, unfinished=started - valid - errors,
+                       run_dropped_iterations=dropped, run_schedule_delta=schedule_delta,
+                       run_first_start_ms=first_ms, run_last_start_ms=last_ms,
+                       run_shortfall_limit=shortfall_limit)
+            if valid + errors:
+                for p in (95, 99):
+                    latency = metric_value(metrics, "http_req_duration" + tag, f"p({p})", math.nan)
+                    if not math.isfinite(latency) or latency < 0:
+                        raise ValueError(f"{service} run {run} missing or invalid p{p} for {tag}")
+                    row[f"p{p}_ms"] = latency
+            rows.append(row)
+            start += seconds
+        window = rows[-len(phases):]
+        if (sum(r["started"] for r in window) != starts
+                or count("iterations") != starts
+                or sum(r["http_200"] for r in window) != count("accepted_responses")
+                or sum(r["started"] - r["unfinished"] for r in window) != count("http_reqs")):
+            raise ValueError(f"{service} run {run} phase totals disagree with k6")
+    return rows
+
+
+def level4_accepted(metrics: dict, label: str) -> int:
+    """Require every iteration to complete exactly one successful, unfiltered request."""
+    requests = metric_value(metrics, "http_reqs", "count", math.nan)
+    if (not requests.is_integer() or requests <= 0
+            or metric_value(metrics, "vus_max", "value") != 400
+            or metric_value(metrics, "iterations", "count") != requests
+            or metric_value(metrics, "accepted_responses", "count") != requests
+            or metric_value(metrics, "filtered_responses", "count") != 0
+            or rate_metric_value(metrics, "http_req_failed", math.nan) != 0
+            or any(metric_value(metrics, key, "passes") != requests
+                   or metric_value(metrics, key, "fails", math.nan) != 0
+                   for key in ("valid_responses", "checks"))):
+        raise ValueError(f"{label} requires 400 VUs and all requests accepted without errors or filtering")
+    return int(requests)
+
+
+def level4_warmup(directory: Path, service: str) -> int:
+    metrics = json.loads((directory / f"{service}-warmup.json").read_text())["metrics"]
+    requests = level4_accepted(metrics, f"{service} qualifying warm-up")
+    rate = metric_value(metrics, "http_reqs", "rate")
+    # k6 omits the drop counter for a constant-rate warm-up with no reported drops.
+    if (not 2970 <= rate <= 3030 or not 9.9 <= requests / rate <= 10.1
+            or metric_value(metrics, "dropped_iterations", "count") != 0):
+        raise ValueError(f"{service} qualifying warm-up missed the Level 4 rate, duration or drop limit")
+    return requests
+
+
+def validate_traffic(directory: Path, meta: dict[str, str], *, calibration: bool = False) -> None:
+    # Preserve the diagnostic even when overload fails the clean-delivery checks below.
+    phases = traffic_rows(directory, meta)
+    write_csv(directory / "traffic.csv", phases, preserve_order=True)
+    print(f"Variable traffic by request start: {directory / 'traffic.csv'}")
+    if any(r["run_dropped_iterations"] or not r["started"] or r["unfinished"]
+           or r["http_503"] or r["other_errors"] for r in phases):
+        raise ValueError("Variable traffic had dropped, missing, unfinished or failed requests. See traffic.csv")
+    if any(not -r["run_shortfall_limit"] <= r["run_schedule_delta"] <= 0 for r in phases):
+        raise ValueError("Variable traffic volume disagrees with the schedule. See traffic.csv")
+    # Responses can drain later, but starts must span the scheduled holds.
+    for row in phases:
+        if row["end_s"] != 90 or row["run_last_start_ms"] is None:
+            continue
+        earliest_last = 90_000 - 1000 / row["to_rps"] - 1
+        if row["run_first_start_ms"] >= 15_000 or not earliest_last <= row["run_last_start_ms"] <= 90_001:
+            raise ValueError("Variable traffic starts disagree with the 90s window. See traffic.csv")
+
+    if meta.get("workload") != "level4":
+        return
+    if (meta["traffic_rates"] != "3000,3000,3000,4500,3000,3000"
+            or meta["preallocated_vus"] != "400" or meta["max_vus"] != "400"
+            or meta["warmup_duration"] != "10s" or meta["warmup_count"] != ("1" if calibration else "2")):
+        raise ValueError("Invalid Level 4 workload settings in run-meta.txt")
+    for row in phases:
+        if calibration or row["phase"] in (7, 11):
+            planned = (row["end_s"] - row["start_s"]) * (row["from_rps"] + row["to_rps"]) / 2
+            if abs(row["started"] - planned) > planned * 0.01:
+                raise ValueError(f"{row['service']} run {row['run']} phase {row['phase']} outside 1% of plan")
+    for service, run, metrics in run_metrics(directory, meta):
+        level4_accepted(metrics, f"{service} run {run}")
+
+
+def validate_calibration(directory: Path) -> None:
+    """Check the Level 4 counting responder workload without receiver or Kafka CPU samples."""
+    try:
+        meta = load_meta(directory / "run-meta.txt")
+        if (meta["workload"] != "level4" or meta["services"] != "calibration" or meta["repeats"] != "1"
+                or meta["delivery_mode"] != "http-only" or meta["kafka_enabled"] != "false"):
+            raise ValueError("Invalid Level 4 calibration metadata")
+        validate_traffic(directory, meta, calibration=True)
+        level4_warmup(directory, "calibration")
+    except DATA_ERRORS as error:
+        raise ValueError(f"Cannot validate calibration: {error}") from error
+
+
 def service_run_rows(results_dir: Path, meta: dict[str, str] | None = None) -> list[dict[str, float | int | str]]:
     rows: list[dict[str, float | int | str]] = []
     if meta is None:
@@ -402,8 +560,13 @@ def service_run_rows(results_dir: Path, meta: dict[str, str] | None = None) -> l
     matrix = meta if "services" in meta or "repeats" in meta else None
     components = ("receiver",) if kafka_enabled_label(meta) == "false" else ("receiver", "kafka")
     counters = meta.get("cpu_method") == "counter-through-settlement"
+    level4 = meta.get("workload") == "level4"
+    if level4 and (not counters or meta.get("delivery_mode") != "confirm"):
+        raise ValueError("Level 4 requires confirm mode and CPU counters through settlement")
 
     for service, run, metrics in run_metrics(results_dir, matrix):
+        if ("traffic_starts" in metrics) != ("traffic_rates" in meta):
+            raise ValueError(f"{service} run {run} traffic profile disagrees with run-meta.txt")
         row: dict[str, float | int | str] = {
             "service": service,
             "run": run,
@@ -436,7 +599,14 @@ def service_run_rows(results_dir: Path, meta: dict[str, str] | None = None) -> l
             expected = row["accepted_responses"] if "kafka" in components else 0
             if run == 1:
                 warmup = 0
-                if "kafka" in components and meta["warmup_duration"] != "0s":
+                if level4:
+                    condition = json.loads((results_dir / f"{service}-condition.json").read_text())["metrics"]
+                    settled = settled_counts(results_dir, service, "condition")
+                    if (sum(settled.values()) != metric_value(condition, "accepted_responses", "count", math.nan)
+                            or settled.keys() != before.keys() or any(before[p] < settled[p] for p in settled)):
+                        raise ValueError(f"{service} conditioning does not match admissions")
+                    warmup = sum(settled.values()) + level4_warmup(results_dir, service)
+                elif "kafka" in components and meta["warmup_duration"] != "0s":
                     warm = json.loads((results_dir / f"{service}-warmup.json").read_text())["metrics"]
                     warmup = metric_value(warm, "accepted_responses", "count")
                 if sum(before.values()) != warmup:
@@ -577,6 +747,8 @@ def mode_priority(current_mode: str, candidate_mode: str) -> int | None:
 
 
 def meta_matches_for_mode_comparison(current_meta: dict[str, str], candidate_meta: dict[str, str]) -> bool:
+    if "traffic_rates" in current_meta or "traffic_rates" in candidate_meta:
+        return False
     if current_meta.get("git_dirty", "").strip().lower() != "false":
         return False
     if candidate_meta.get("git_dirty", "").strip().lower() != "false":
@@ -732,11 +904,13 @@ def build_mode_comparison(
     }
 
 
-def write_csv(path: Path, rows: list[dict[str, float | int | str]]) -> None:
+def write_csv(path: Path, rows: list[dict[str, float | int | str]], *, preserve_order: bool = False) -> None:
     if not rows:
         return
 
-    fieldnames = sorted({key for row in rows for key in row.keys()})
+    fieldnames = list(dict.fromkeys(key for row in rows for key in row))
+    if not preserve_order:
+        fieldnames.sort()
     with path.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
@@ -935,17 +1109,27 @@ def write_summary_markdown(
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: collate-benchmark-results.py <results-dir>", file=sys.stderr)
+    calibration = sys.argv[1:2] == ["--calibration"]
+    if len(sys.argv) != (3 if calibration else 2):
+        print("usage: collate-benchmark-results.py [--calibration] <results-dir>", file=sys.stderr)
         return 1
 
-    results_dir = Path(sys.argv[1]).resolve()
+    results_dir = Path(sys.argv[-1]).resolve()
     try:
+        if calibration:
+            validate_calibration(results_dir)
+            return 0
         meta = load_meta(results_dir / "run-meta.txt")
+        if "traffic_rates" in meta or meta.get("workload") == "level4":
+            validate_traffic(results_dir, meta)
         rows = service_run_rows(results_dir, meta)
     except DATA_ERRORS as error:
-        print(f"Cannot rank benchmark results in {results_dir}: {error}", file=sys.stderr)
+        print(f"Cannot validate benchmark results in {results_dir}: {error}", file=sys.stderr)
         return 1
+    if "traffic_rates" in meta:
+        # Offered traffic fixes the rate. Do not create a capacity leaderboard or site snapshot.
+        write_csv(results_dir / "runs.csv", rows)
+        return 0
     aggregates = aggregate_rows(rows)
     mode_comparison = build_mode_comparison(results_dir, meta, aggregates)
 

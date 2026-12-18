@@ -1,6 +1,6 @@
 # Quick Start Guide - Kafka KRaft Edition
 
-To run the standard benchmark, skip directly to [Performance Testing](#performance-testing). The manual stack below is optional.
+To run the Level 4 reference workload or the standard throughput benchmark, skip to [Performance Testing](#performance-testing). The manual stack below is optional.
 
 ## Prerequisites
 - Docker Engine 28+ with Docker Compose v2.17+ or a compatible Docker Desktop
@@ -106,7 +106,7 @@ Sign in as `admin`. Supply the secret when creating or recreating Grafana, inclu
 
 ## Performance Testing
 
-Use a clean Git checkout on a quiet host. On AWS, one isolated Linux EC2 instance runs Docker, Kafka, the receivers and k6. Keep the benchmark ports private. The standard run needs outbound access for package downloads and image builds. It uses the local Kafka broker and leaves the sinker, PostgreSQL and monitoring off.
+Use a clean Git checkout on a quiet host. The commands below share one machine between Docker, Kafka, the receivers and k6. Keep the benchmark ports private. Allow outbound access for package downloads and image builds. The runner uses the local Kafka broker and leaves the sinker, PostgreSQL and monitoring off.
 
 Install Docker Engine 28+, Docker Compose v2.17+ with BuildKit and Buildx, Bash, Git, Python 3.10+, curl, k6 and Node.js 24–26 with npm. Use the host's native CPU architecture. Keep loopback ports `9092`, `8070`–`8073` and `8075`–`8077` free. If you started the example stack above, [stop it](#clean-up) first.
 
@@ -118,7 +118,7 @@ Run these commands in the repository root. The Kafka checker uses the Node recei
 
 ```bash
 npm ci --prefix services/node-receiver --ignore-scripts --no-audit --no-fund
-BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
+BENCHMARK_WORKLOAD=level4 BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
 ```
 
 ### 2. Check one receiver
@@ -133,7 +133,17 @@ COMPOSE_PROJECT_NAME=rtbsmoke BENCHMARK_SERVICES=go-receiver \
 
 Check that the run finishes and writes `results/<timestamp>/summary.md`. If you set `OUT_DIR`, choose a fresh directory for each run. Keep the full results directory private because it includes host details and container configurations.
 
-### 3. Run the standard benchmark
+### 3. Run the Level 4 reference workload
+
+```bash
+COMPOSE_PROJECT_NAME=rtblevel4 BENCHMARK_WORKLOAD=level4 scripts/run-benchmark-matrix.sh
+```
+
+Level 4 runs all seven receivers in strict-1 Kafka confirm mode at **3,000 → 4,500 → 3,000 requests/s**. It requests zero Kafka linger. Leave the traffic and producer settings unset. For a functional check, add `REPEATS=1` before the script name. Use the default three measurements for comparisons.
+
+If calibration fails, inspect `results/<timestamp>/calibration/` and check host load before retrying. Inspect `traffic.csv` for the [surge and recovery phases](README.md#variable-traffic-and-recovery) and `runs.csv` for measured totals. Check the command's exit status before using results. The local generator shares CPU with the workload, so compare results only with the same host arrangement.
+
+### Alternative throughput tests
 
 Choose one command per run. The runner builds local images and checks all three modes before timing the selected one. Even an `http-only` run needs Kafka for these checks.
 
@@ -158,12 +168,13 @@ For a lighter check, prefix each command with `RATE=100` to schedule 100 request
 
 ### 4. Check results and clean up
 
-Check all 21 measured runs in `runs.csv` before interpreting `summary.md`. Review failed requests, filtered responses, dropped iterations, latency tails and whether k6 had headroom. In Kafka modes, compare accepted HTTP responses with local admissions and Kafka client completions. See [how to read the results](README.md#read-the-results) for CPU measurement details. Treat missing counters as unknown. If required evidence is missing, fix the cause and repeat in a fresh directory.
+Check every measured run in `runs.csv`. Only the standard throughput tests produce `summary.md`. Review failed requests, filtered responses, dropped iterations, latency tails and whether k6 had headroom. In Kafka modes, compare accepted HTTP responses with local admissions and Kafka client completions. See [how to read the results](README.md#read-the-results) for CPU measurement details. Treat missing counters as unknown. If required evidence is missing, fix the cause and repeat in a fresh directory.
 
 The runner stops its services. Remove the stopped containers and networks for the projects you ran. These commands preserve named volumes. Choose new project names for subsequent runs and use those names for cleanup.
 
 ```bash
 docker compose -p rtbsmoke --profile '*' down
+docker compose -p rtblevel4 --profile '*' down
 docker compose -p rtbconfirm --profile '*' down
 docker compose -p rtbenqueue --profile '*' down
 docker compose -p rtbhttp --profile '*' down
