@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 from datetime import datetime
+from html import escape
 from pathlib import Path
 
 
@@ -549,11 +550,57 @@ def load_site_data(refresh_source_data: bool = False) -> dict[str, object]:
     )
 
 
+def surge_row(rank: int, row: dict, maximum: float) -> str:
+    peak = row["peak_p99_ms"]
+    width = 100 * peak / maximum
+    return (
+        f'<tr><td>{rank}</td><th scope="row"><span class="symbol {escape(row["service_id"])}"></span>'
+        f'{escape(row["service_label"])}</th>'
+        f'<td class="selected"><span class="score"><span class="track"><i style="width:{width:.4f}%"></i>'
+        f'</span>{peak:.3f} ms</span>'
+        f'<small class="range">{row["peak_p99_min_ms"]:.3f}–{row["peak_p99_max_ms"]:.3f}</small></td>'
+        f'<td>{row["before_p99_ms"]:.3f} ms</td><td>{row["peak_p95_ms"]:.3f} ms</td>'
+        f'<td>{row["recovery_p99_ms"]:.3f} ms</td><td>{row["final_p99_ms"]:.3f} ms</td>'
+        f'<td>{row["requests_per_cpu_second"]:,}</td></tr>'
+    )
+
+
+def render_dashboard(html: str, snapshots: list[dict]) -> str:
+    # Both build paths supply approved snapshots in newest-first order.
+    snapshot = next(
+        (s for s in snapshots if s.get("workload_kind") == "surge" and s.get("publication_state") == "published"),
+        None,
+    )
+    if snapshot is None:
+        return html.replace('id="results"', 'id="results" hidden').replace(
+            '<output id="status" hidden></output>',
+            '<output id="status">No published traffic surge results are available.</output>',
+        )
+
+    rows = sorted(snapshot["rows"], key=lambda row: row["peak_p99_ms"])
+    if not rows:
+        raise ValueError("Published surge results must include receiver rankings.")
+    maximum = max(1, rows[-1]["peak_p99_ms"])
+    day = datetime.fromisoformat(snapshot["date_label"]).date()
+    run_date = f'<time id="run-date" datetime="{day}">{day:%b} {day.day}, {day.year}</time>'
+    outcomes = (
+        f'{snapshot["http_200"]:,d} requests · {snapshot["http_errors"]:d} errors · '
+        f'{snapshot["dropped_iterations"]:d} k6 drops'
+    )
+    table = "\n".join(surge_row(rank, row, maximum) for rank, row in enumerate(rows, 1))
+    html = html.replace('<time id="run-date"></time>', run_date)
+    html = html.replace("<!-- surge-outcomes -->", outcomes)
+    return html.replace("<!-- surge-rows -->", table)
+
+
 def build_site() -> None:
     site_data = load_site_data(refresh_source_data=env_flag("BENCHMARK_SITE_REFRESH_DATA"))
     if SITE_DIST_DIR.exists():
         shutil.rmtree(SITE_DIST_DIR)
     shutil.copytree(SITE_SRC_DIR, SITE_DIST_DIR, ignore=shutil.ignore_patterns(".DS_Store"))
+
+    dashboard = SITE_DIST_DIR / "index.html"
+    dashboard.write_text(render_dashboard(dashboard.read_text(), site_data["snapshots"]))
 
     data_path = SITE_DIST_DIR / "data" / "site-data.json"
     data_path.parent.mkdir(parents=True, exist_ok=True)
