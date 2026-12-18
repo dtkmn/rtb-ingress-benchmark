@@ -3,11 +3,13 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { isAbsolute } from 'node:path';
 
-const directory = process.argv[2];
+const [, , directory, generator] = process.argv;
+if (!generator || !isAbsolute(generator)) throw new Error('Calibration requires an absolute executable path');
 const rates = process.env.TRAFFIC_RATES;
 const remote = 'BENCHMARK_K6_HOST' in process.env || 'BENCHMARK_TARGET_IP' in process.env;
-if (remote) execFileSync('python3', ['k6/remote.py', '--check']);
+if (remote) execFileSync(generator, ['k6/remote.py', '--check']);
 const address = remote ? process.env.BENCHMARK_TARGET_IP : '127.0.0.1';
 let requests = 0;
 const server = createServer((req, res) => {
@@ -27,10 +29,10 @@ async function run(name, duration, rate, traffic) {
     const file = `${directory}/calibration-${name}`;
     const env = { ...process.env, BASE_URL: `http://${address}:${server.address().port}`,
         VUS: '', DURATION: duration, RATE: rate, TRAFFIC_RATES: traffic };
-    const child = remote
-        ? spawn('python3', ['k6/remote.py', String(server.address().port), file + '.json'], { env, timeout: 165_000 })
-        : spawn('k6', ['run', '--address', '', '--summary-export', file + '.json', 'k6/load-test.js'],
-            { env, timeout: 150_000 });
+    const args = remote
+        ? ['k6/remote.py', String(server.address().port), file + '.json']
+        : ['run', '--address', '', '--summary-export', file + '.json', 'k6/load-test.js'];
+    const child = spawn(generator, args, { env, timeout: remote ? 165_000 : 150_000 });
     let log = '';
     child.stdout.on('data', chunk => { log += chunk; });
     child.stderr.on('data', chunk => { log += chunk; });

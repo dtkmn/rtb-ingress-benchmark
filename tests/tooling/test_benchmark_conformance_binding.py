@@ -106,6 +106,8 @@ def event(kind, **extra):
         stream.write(json.dumps({'kind': kind, **extra}) + '\\n')
 if name == 'python3':
     script = args[1] if args[:1] == ['-m'] else args[0]
+    if script == 'k6/remote.py':
+        sys.exit('The generator must not reuse the Python shim cached from PATH')
     if script == 'scripts.lib.run_conformance_gate':
         event('gate', args=args)
         if '--output' in args:
@@ -165,6 +167,7 @@ elif name == 'node':
         if os.getenv('BENCHMARK_K6_HOST'):
             node = os.environ['BINDING_NODE']
             os.execv(node, [node, '--require', './offline.cjs', *args])
+        assert args[-1] == os.environ['BENCHMARK_K6_BIN']
         event('calibration', rates=os.environ['TRAFFIC_RATES'], gomaxprocs=os.getenv('GOMAXPROCS'))
 elif name == 'ssh':
     import subprocess
@@ -208,6 +211,13 @@ else:
                    BINDING_STATS_FAIL='1' if stats_fail else '0', BINDING_OVERRIDE=override)
         if workload:
             env.pop('DURATION')
+            if workload.get('BENCHMARK_WORKLOAD') == 'level4':
+                # Calibration and every window must use the selected binary, even with a different k6 on PATH.
+                pinned = root / 'selected bin' / 'k6'
+                pinned.parent.mkdir()
+                shutil.copy2(commands / 'k6', pinned)
+                (commands / 'k6').write_text('#!/bin/sh\nexit 92\n')
+                env['BENCHMARK_K6_BIN'] = str(pinned)
             env.update(workload)
         if strict:
             for key in ('BENCHMARK_PRESET', 'BENCHMARK_DELIVERY_MODE', 'BENCHMARK_FAIRNESS_PROFILE'):
@@ -306,6 +316,7 @@ else:
 
     def test_level4_rejects_conflicting_settings_before_startup(self):
         for key, value in [('WARMUP_DURATION', '0s'), ('MAX_VUS', '500'), ('BENCHMARK_KAFKA_LINGER_MS', '10'),
+                           ('BENCHMARK_K6_BIN', 'k6'),
                            ('TRAFFIC_RATES', '3000,3000,3000,5000,3000,3000')]:
             with self.subTest(key=key):
                 result, calls, _, _ = self.run_matrix(strict=True, workload={

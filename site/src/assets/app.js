@@ -293,41 +293,37 @@ function archive(snapshots) {
 
 let renderView;
 
-async function start() {
-  const status = query("#status");
-  try {
-    const data = await loadData();
-    const snapshots = data.snapshots.filter(s => s.publication_state === "published")
-      .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-    if (!snapshots.length) throw new Error("No published snapshots are available.");
-    const historical = snapshots.filter(s => s.workload_kind !== "surge");
-    if (document.body.dataset.page === "history") {
-      if (!historical.length) throw new Error("No historical snapshots are available.");
-      renderView = () => {
-        historicalRankings(historical);
-        archive(historical);
-      };
-    } else {
-      // Preserve bookmarks from when the home page hosted fixed-concurrency rankings.
-      const search = params();
-      if (historical.some(s => s.id === search.get("snapshot")) ||
-          (!search.has("snapshot") && Object.hasOwn(modes, search.get("mode")))) {
-        const url = new URL("history/index.html", root);
-        url.search = search;
-        url.hash = location.hash || "rankings";
-        location.replace(url);
-        return;
-      }
-      const surge = snapshots.filter(s => s.workload_kind === "surge");
-      renderView = () => dashboard(surge.find(s => s.id === params().get("snapshot")) || surge[0]);
+function start(data) {
+  const snapshots = data.snapshots.filter(s => s.publication_state === "published")
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  if (!snapshots.length) throw new Error("No published snapshots are available.");
+  const historical = snapshots.filter(s => s.workload_kind !== "surge");
+  if (document.body.dataset.page === "history") {
+    if (!historical.length) throw new Error("No historical snapshots are available.");
+    renderView = () => {
+      historicalRankings(historical);
+      archive(historical);
+    };
+  } else {
+    // Preserve bookmarks from when the home page hosted fixed-concurrency rankings.
+    const search = params();
+    if (historical.some(s => s.id === search.get("snapshot")) ||
+        (!search.has("snapshot") && Object.hasOwn(modes, search.get("mode")))) {
+      const url = new URL("history/index.html", root);
+      url.search = search;
+      url.hash = location.hash || "rankings";
+      location.replace(url);
+      return;
     }
-    renderView();
-    window.addEventListener("popstate", renderView);
-    query("#results").hidden = false;
-    status.hidden = true;
-  } catch (error) {
-    status.textContent = error.message;
+    const surge = snapshots.filter(s => s.workload_kind === "surge");
+    renderView = () => dashboard(surge.find(s => s.id === params().get("snapshot")) || surge[0]);
   }
+  renderView();
+  window.addEventListener("popstate", renderView);
+  query("#results").hidden = false;
+  query("#status").hidden = true;
 }
 
-start();
+loadData().then(start).catch(error => {
+  query("#status").textContent = error.message;
+});
