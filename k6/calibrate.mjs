@@ -1,11 +1,14 @@
 // Run only before Level 4. Count completed POSTs independently of k6.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 
 const directory = process.argv[2];
 const rates = process.env.TRAFFIC_RATES;
+const remote = 'BENCHMARK_K6_HOST' in process.env || 'BENCHMARK_TARGET_IP' in process.env;
+if (remote) execFileSync('python3', ['k6/remote.py', '--check']);
+const address = remote ? process.env.BENCHMARK_TARGET_IP : '127.0.0.1';
 let requests = 0;
 const server = createServer((req, res) => {
     req.resume();
@@ -22,10 +25,12 @@ const server = createServer((req, res) => {
 async function run(name, duration, rate, traffic) {
     const before = requests;
     const file = `${directory}/calibration-${name}`;
-    const env = { ...process.env, BASE_URL: `http://127.0.0.1:${server.address().port}`,
+    const env = { ...process.env, BASE_URL: `http://${address}:${server.address().port}`,
         VUS: '', DURATION: duration, RATE: rate, TRAFFIC_RATES: traffic };
-    const child = spawn('k6', ['run', '--address', '', '--summary-export', file + '.json', 'k6/load-test.js'],
-        { env, timeout: 150_000 });
+    const child = remote
+        ? spawn('python3', ['k6/remote.py', String(server.address().port), file + '.json'], { env, timeout: 165_000 })
+        : spawn('k6', ['run', '--address', '', '--summary-export', file + '.json', 'k6/load-test.js'],
+            { env, timeout: 150_000 });
     let log = '';
     child.stdout.on('data', chunk => { log += chunk; });
     child.stderr.on('data', chunk => { log += chunk; });
@@ -39,7 +44,7 @@ async function run(name, duration, rate, traffic) {
     if (requests - before !== metrics.http_reqs.count) throw new Error('Calibration POST count mismatch');
 }
 
-server.listen(0, '127.0.0.1');
+server.listen(remote ? 8074 : 0, address);
 await once(server, 'listening');
 try {
     await run('warmup', '10s', rates.split(',')[0], '');

@@ -106,6 +106,8 @@ Sign in as `admin`. Supply the secret when creating or recreating Grafana, inclu
 
 ## Performance Testing
 
+For a comparison with a separate load generator, follow the [two-instance AWS guide](docs/AWS_LEVEL4.md). The launcher handles installation on both hosts and cleanup. For a local check, continue below.
+
 Use a clean Git checkout on a quiet host. The commands below share one machine between Docker, Kafka, the receivers and k6. Keep the benchmark ports private. Allow outbound access for package downloads and image builds. The runner uses the local Kafka broker and leaves the sinker, PostgreSQL and monitoring off.
 
 Install Docker Engine 28+, Docker Compose v2.17+ with BuildKit and Buildx, Bash, Git, Python 3.10+, curl, k6 and Node.js 24–26 with npm. Use the host's native CPU architecture. Keep loopback ports `9092`, `8070`–`8073` and `8075`–`8077` free. If you started the example stack above, [stop it](#clean-up) first.

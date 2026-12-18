@@ -6,7 +6,15 @@
 
 A living benchmark harness for RTB-style ingress services across popular backend runtimes and frameworks.
 
-**[Run the Level 4 reference benchmark](QUICKSTART.md#performance-testing)** to compare how seven receivers handle the same surge from 3,000 to 4,500 requests/s and recover at 3,000/s. Each HTTP success waits for the Kafka leader's acknowledgement. The [standard commands](#run-the-benchmark-from-a-fresh-checkout) remain available for throughput testing.
+**Level 4** compares how seven receivers handle the same surge from 3,000 to 4,500 requests/s and recover at 3,000/s. Each HTTP success waits for the Kafka leader's acknowledgement.
+
+For comparisons, [set up two AWS instances](docs/AWS_LEVEL4.md) so k6 has its own CPU and memory. From a clean, published checkout, the following command starts both hosts, collects results and cleans up. Budget about **US$0.83 per hour** in Northern Virginia before extras.
+
+```bash
+python3 scripts/run-aws-level4.py --run
+```
+
+Use the [local quickstart](QUICKSTART.md#performance-testing) to check your setup without AWS charges. The [standard commands](#run-the-benchmark-from-a-fresh-checkout) measure throughput at fixed concurrency.
 
 ## Published historical snapshots
 

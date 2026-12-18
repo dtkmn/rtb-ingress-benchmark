@@ -70,6 +70,20 @@ class ImageBindingTests(unittest.TestCase):
             (root / 'docker-compose.override.yml').write_text('services: {}\n')
         (root / 'scripts').mkdir()
         shutil.copyfile(MATRIX, root / 'scripts/run-benchmark-matrix.sh')
+        if workload and ('BENCHMARK_K6_HOST' in workload or 'BENCHMARK_TARGET_IP' in workload):
+            (root / 'k6').mkdir()
+            for name in ('remote.py', 'calibrate.mjs', 'load-test.js'):
+                shutil.copyfile(MATRIX.parents[1] / 'k6' / name, root / 'k6' / name)
+            # Exercise the calibration runner and its child processes without opening a socket.
+            (root / 'offline.cjs').write_text("""
+require('node:http').Server.prototype.listen = function (port, host) {
+    require('node:assert').deepStrictEqual([port, host], [8074, process.env.BENCHMARK_TARGET_IP]);
+    this.address = () => ({ port });
+    this.close = () => {};
+    process.nextTick(() => this.emit('listening'));
+};
+""")
+            (root / 'ssh-result').write_text(workload.get('BINDING_SSH_RESULT', '0'))
         commands = root / 'bin'
         commands.mkdir()
         events = root / 'events.jsonl'
@@ -142,12 +156,29 @@ elif name == 'docker':
         signal.alarm(5)
         signal.pause()
 elif name == 'curl':
+    if os.getenv('BENCHMARK_K6_HOST'): event('curl', args=args)
     print('200' if '--write-out' in args else '{}')
 elif name == 'node':
     if '--offsets-only' in args:
         event('offsets', count=args[args.index('--count')+1])
     elif '--check' not in args:
+        if os.getenv('BENCHMARK_K6_HOST'):
+            node = os.environ['BINDING_NODE']
+            os.execv(node, [node, '--require', './offline.cjs', *args])
         event('calibration', rates=os.environ['TRAFFIC_RATES'], gomaxprocs=os.getenv('GOMAXPROCS'))
+elif name == 'ssh':
+    import subprocess
+    assert 'AWS_SESSION_TOKEN' not in os.environ and 'GOMAXPROCS' not in os.environ
+    os.environ['BINDING_EVENTS'] = str(Path.cwd() / 'events.jsonl')
+    script = sys.stdin.read()
+    subprocess.run(['/bin/bash', '-n'], input=script, text=True, check=True)
+    event('ssh', args=args, script=script)
+    print('remote progress', file=sys.stderr)
+    result = Path('ssh-result').read_text()
+    if result == '255': sys.exit(255)
+    if result == 'missing': sys.exit(0)
+    print('{"metrics":{"http_reqs":{"count":0}}}')
+    if ':8072 ' in script and 'DURATION=90s' in script: sys.exit(int(result))
 elif name == 'k6':
     event('k6', base_url=os.environ['BASE_URL'], warmup='--quiet' in args, gomaxprocs=os.environ.get('GOMAXPROCS'),
           traffic=[os.environ.get(key) for key in ('TRAFFIC_RATES', 'RATE', 'DURATION', 'PREALLOCATED_VUS', 'MAX_VUS')])
@@ -159,7 +190,7 @@ elif name == 'k6':
 else:
     raise RuntimeError('Unexpected stub command: ' + name)
 """
-        for name in ('python3', 'git', 'docker', 'curl', 'k6', 'node'):
+        for name in ('python3', 'git', 'docker', 'curl', 'k6', 'node', 'ssh'):
             command = commands / name
             command.write_text('#!' + sys.executable + '\n' + stub)
             command.chmod(0o755)
@@ -172,7 +203,8 @@ else:
                    BENCHMARK_DELIVERY_MODE='http-only', BENCHMARK_FAIRNESS_PROFILE='fixed-envelope',
                    BENCHMARK_SERVICES=' '.join(services), BENCHMARK_CONFORMANCE_REPORT=str(report_path) if cached else '',
                    BINDING_EVENTS=str(events), BINDING_REPORT=json.dumps(report), BINDING_ACTUAL=json.dumps(actual),
-                   BINDING_REAL_PYTHON=sys.executable, BINDING_RUNTIME_FAIL='1' if runtime_fail else '0',
+                   BINDING_REAL_PYTHON=sys.executable, BINDING_NODE=shutil.which('node') or '',
+                   BINDING_RUNTIME_FAIL='1' if runtime_fail else '0',
                    BINDING_STATS_FAIL='1' if stats_fail else '0', BINDING_OVERRIDE=override)
         if workload:
             env.pop('DURATION')
@@ -280,6 +312,62 @@ else:
                     'BENCHMARK_WORKLOAD': 'level4', 'WARMUP_DURATION': '10s', key: value})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(key, result.stderr)
+                self.assertFalse(calls)
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for Level 4 calibration')
+    def test_separate_generator_routes_all_five_windows_and_keeps_threshold_evidence(self):
+        workload = dict(BENCHMARK_WORKLOAD='level4', WARMUP_DURATION='10s', BENCHMARK_K6_HOST='10.0.0.2',
+                        BENCHMARK_TARGET_IP='10.0.0.3', AWS_SESSION_TOKEN='fixture-only', BINDING_SSH_RESULT='99')
+        result, calls, output, _ = self.run_matrix(strict=True, workload=workload)
+        self.assertEqual(result.returncode, 99, result.stdout + result.stderr)
+        self.assertFalse(any(e['kind'] == 'k6' for e in calls))
+        self.assertTrue(any(e['kind'] == 'collate' for e in calls))
+        self.assertTrue(any(e['kind'] == 'curl' and 'http://localhost:8072/benchmark/state' in e['args'] for e in calls))
+        remote = [e for e in calls if e['kind'] == 'ssh']
+        self.assertEqual(len(remote), 5)
+        for call, port, duration in zip(remote, [8074, 8074, 8072, 8072, 8072], [10, 90, 10, 10, 90]):
+            self.assertIn('ubuntu@10.0.0.2', call['args'])
+            self.assertIn(f'BASE_URL=http://10.0.0.3:{port} DURATION={duration}s', call['script'])
+            self.assertIn('PREALLOCATED_VUS=400 MAX_VUS=400', call['script'])
+            self.assertNotIn('fixture-only', str(call))
+        for subdir in (output, output / 'calibration'):
+            self.assertIn('generator=external', (subdir / 'run-meta.txt').read_text().splitlines())
+        self.assertIn('remote progress', (output / 'go-receiver-run-01.txt').read_text())
+        self.assertIn('metrics', json.loads((output / 'go-receiver-run-01-summary.json').read_text()))
+        self.assertEqual((output / 'go-receiver-run-01-summary.exit').read_text().strip(), '99')
+        self.assertEqual((output / 'calibration/calibration-warmup.exit').read_text().strip(), '0')
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for Level 4 calibration')
+    def test_separate_generator_failure_never_falls_back_to_local_k6(self):
+        workload = dict(BENCHMARK_WORKLOAD='level4', WARMUP_DURATION='10s', BENCHMARK_K6_HOST='10.0.0.2',
+                        BENCHMARK_TARGET_IP='10.0.0.3')
+        for failure in ('255', 'missing'):
+            with self.subTest(failure=failure):
+                result, calls, output, _ = self.run_matrix(strict=True, workload=dict(workload, BINDING_SSH_RESULT=failure))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(sum(e['kind'] == 'ssh' for e in calls), 1)
+                self.assertFalse(any(e['kind'] in ('k6', 'gate', 'collate') for e in calls))
+                self.assertFalse((output / 'calibration/calibration-warmup.json').exists())
+
+    def test_separate_generator_rejects_leftover_summary_before_connecting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / 'go-receiver-run-01-summary.json'
+            summary.write_text('earlier summary')
+            env = dict(PATH=tmp, BENCHMARK_K6_HOST='10.0.0.2', BENCHMARK_TARGET_IP='10.0.0.3',
+                       DURATION='90s', RATE='0', TRAFFIC_RATES='3000,3000,3000,4500,3000,3000')
+            result = subprocess.run([sys.executable, 'k6/remote.py', '8072', str(summary)], cwd=MATRIX.parents[1],
+                                    env=env, capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Refusing to reuse', result.stderr)
+            self.assertEqual(summary.read_text(), 'earlier summary')
+
+    def test_separate_generator_requires_distinct_private_ips_before_startup(self):
+        for target in ('', '127.0.0.1', '10.0.0.2', '10.0.0.3;false', '203.0.113.1'):
+            with self.subTest(target=target):
+                result, calls, _, _ = self.run_matrix(strict=True, workload=dict(
+                    BENCHMARK_WORKLOAD='level4', WARMUP_DURATION='10s',
+                    BENCHMARK_K6_HOST='10.0.0.2', BENCHMARK_TARGET_IP=target))
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertFalse(calls)
 
     def test_invalid_traffic_stops_before_startup(self):

@@ -26,9 +26,11 @@
           <img src="assets/brand/rtb-ingress-icon.svg" alt="" />
           <span>RTB Ingress Benchmark</span>
         </a>
-        <h1>Runtime rankings with Kafka in the blast radius</h1>
+        <h1>Historical throughput rankings</h1>
         <p class="lede">
-          Latest verified rankings by benchmark mode. Fast to scan, harder to misread.
+          These snapshots compare throughput at fixed concurrency. The current
+          <a href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/docs/AWS_LEVEL4.md">Level 4 benchmark</a>
+          measures latency and recovery as traffic rises from 3,000 to 4,500 requests/s and returns to 3,000.
         </p>
       </div>
       <nav class="top-nav">
@@ -59,7 +61,7 @@
           <div class="section-head">
             <div>
               <p class="eyebrow">Ranking Table</p>
-              <h2>Latest ranking for the selected mode</h2>
+              <h2>Ranking for the selected snapshot</h2>
             </div>
             <div class="sort-controls" id="sort-controls"></div>
           </div>

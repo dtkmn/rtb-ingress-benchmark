@@ -300,6 +300,12 @@ validate_profile() {
 
 validate_service_set
 validate_profile
+k6_tool=k6
+if [[ -n "${BENCHMARK_K6_HOST+x}${BENCHMARK_TARGET_IP+x}" ]]; then
+  require_value BENCHMARK_WORKLOAD "$BENCHMARK_WORKLOAD" level4 "a separate k6 generator"
+  python3 k6/remote.py --check || fail_guardrail "Set BENCHMARK_K6_HOST and BENCHMARK_TARGET_IP to distinct private IPv4 addresses"
+  k6_tool=ssh
+fi
 if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
   require_value BENCHMARK_PRESET "$BENCHMARK_PRESET" strict-1 level4
   require_value BENCHMARK_DELIVERY_MODE "$DELIVERY_MODE" confirm level4
@@ -332,9 +338,19 @@ GIT_CHANGED_FILES="$(git status --porcelain | awk '{ print substr($0, 4) }' | pa
 GIT_DIRTY=false
 if [[ -n "$GIT_CHANGED_FILES" ]]; then GIT_DIRTY=true; fi
 
-for tool in curl docker k6; do
+for tool in curl docker "$k6_tool"; do
   command -v "$tool" >/dev/null || fail_guardrail "$tool is required on the benchmark host"
 done
+
+run_k6() {
+  local summary="$1"
+  shift
+  if [[ "$k6_tool" == ssh ]]; then
+    python3 k6/remote.py "${BASE_URL##*:}" "$summary"
+  else
+    env -u GOMAXPROCS k6 run "$@" --summary-export "$summary" k6/load-test.js
+  fi
+}
 
 benchmark_uses_kafka() {
   [[ "$DELIVERY_MODE" != "http-only" ]]
@@ -724,10 +740,15 @@ EOF
 fi
 if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
   printf 'workload=level4\nwarmup_count=2\n' >>"$OUT_DIR/run-meta.txt"
-  echo "==> calibrating Level 4 against a local counting responder"
+  if [[ "$k6_tool" == ssh ]]; then
+    echo 'generator=external' >>"$OUT_DIR/run-meta.txt"
+    echo "==> calibrating Level 4 from the separate k6 generator"
+  else
+    echo "==> calibrating Level 4 against a local counting responder"
+  fi
   calibration="$OUT_DIR/calibration"
   mkdir "$calibration"
-  grep -E '^(workload|duration|rate|vus|warmup_duration|warmup_rate|traffic_rates|traffic_timing|preallocated_vus|max_vus)=' \
+  grep -E '^(workload|generator|duration|rate|vus|warmup_duration|warmup_rate|traffic_rates|traffic_timing|preallocated_vus|max_vus)=' \
     "$OUT_DIR/run-meta.txt" >"$calibration/run-meta.txt"
   printf 'services=calibration\nrepeats=1\ndelivery_mode=http-only\nkafka_enabled=false\nwarmup_count=1\n' >>"$calibration/run-meta.txt"
   env -u GOMAXPROCS TRAFFIC_RATES="$TRAFFIC_RATES" node k6/calibrate.mjs "$calibration"
@@ -794,7 +815,7 @@ for service in "${SERVICES[@]}"; do
       status=0
       BASE_URL="$base_url" DURATION="$WARMUP_DURATION" VUS="$VUS" RATE="$warmup_rate" TRAFFIC_RATES="" \
         LMT_PERCENT="$LMT_PERCENT" BLOCKED_IP_PERCENT="$BLOCKED_IP_PERCENT" \
-        env -u GOMAXPROCS k6 run "${warmup_options[@]}" --summary-export "$prefix.json" k6/load-test.js >"$prefix.log" 2>&1 || status=$?
+        run_k6 "$prefix.json" "${warmup_options[@]}" >"$prefix.log" 2>&1 || status=$?
       if (( status != 0 && status != 99 )); then cat "$prefix.log" >&2; exit "$status"; fi
       if [[ "$step" == condition ]]; then
         capture_settled "$prefix-settled.json"
@@ -822,7 +843,7 @@ for service in "${SERVICES[@]}"; do
     status=0
     BASE_URL="$base_url" DURATION="$DURATION" VUS="$VUS" RATE="$RATE" TRAFFIC_RATES="$TRAFFIC_RATES" \
       LMT_PERCENT="$LMT_PERCENT" BLOCKED_IP_PERCENT="$BLOCKED_IP_PERCENT" \
-      env -u GOMAXPROCS k6 run --summary-export "$prefix-summary.json" k6/load-test.js 2>&1 \
+      run_k6 "$prefix-summary.json" 2>&1 \
       | tee "$prefix.txt" || status=$?
 
     if [[ "$BENCHMARK_WORKLOAD" == level4 ]] && grep -Eq 'level=(warning|error)|[1-9][0-9]* interrupted iterations' "$prefix.txt"; then
