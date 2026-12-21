@@ -1,4 +1,4 @@
-// Run only before Level 4. Count completed POSTs independently of k6.
+// Count completed POSTs independently of k6 before surge or sustained traffic.
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { accessSync, constants, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -8,6 +8,26 @@ const directory = process.argv[2];
 if (!directory || process.argv.length !== 3) throw new Error('Usage: node k6/calibrate.mjs <directory|--print-generator>');
 const rates = process.env.TRAFFIC_RATES;
 const remote = 'BENCHMARK_K6_HOST' in process.env || 'BENCHMARK_TARGET_IP' in process.env;
+const sustained = process.env.SUSTAINED_MINUTES;
+const sustainedTrial = process.env.BENCHMARK_WORKLOAD === 'sustained-trial';
+const awsSustained = process.env.BENCHMARK_AWS_SUSTAINED === '1';
+if (awsSustained) {
+    if (!remote || !sustainedTrial || 'BENCHMARK_K6_BIN' in process.env
+        || (!sustained && directory !== '--print-generator')) {
+        throw new Error('Sustained calibration needs separate hosts, the sustained trial and no generator override');
+    }
+} else if ('BENCHMARK_AWS_SUSTAINED' in process.env || (remote && (sustained || sustainedTrial))) {
+    throw new Error('Sustained calibration on separate hosts requires BENCHMARK_AWS_SUSTAINED=1');
+}
+const transport = awsSustained ? 'k6/remote_sustained.py' : 'k6/remote.py';
+if (sustained) {
+    const rate = Number(process.env.RATE);
+    if (rates || sustained !== '1' || process.env.DURATION !== '1m'
+        || !Number.isInteger(rate) || rate < 3750 || rate > 25000
+        || process.env.PREALLOCATED_VUS !== '400' || process.env.MAX_VUS !== '400') {
+        throw new Error('Sustained calibration requires one minute at 125% load and 400 fixed VUs');
+    }
+}
 
 // The matrix uses this same selection for the warm-ups and measured windows.
 const installedPaths = remote
@@ -47,8 +67,9 @@ async function run(name, duration, rate, traffic) {
     const file = `${directory}/calibration-${name}`;
     const env = { ...process.env, BASE_URL: `http://${address}:${server.address().port}`,
         VUS: '', DURATION: duration, RATE: rate, TRAFFIC_RATES: traffic };
+    if (name === 'warmup') delete env.SUSTAINED_MINUTES;
     const args = remote
-        ? ['k6/remote.py', String(server.address().port), file + '.json']
+        ? [transport, String(server.address().port), file + '.json']
         : ['run', '--address', '', '--summary-export', file + '.json', 'k6/load-test.js'];
     const child = spawn(generator, args, { env, timeout: remote ? 165_000 : 150_000 });
     let log = '';
@@ -62,17 +83,38 @@ async function run(name, duration, rate, traffic) {
     }
     const { metrics } = JSON.parse(readFileSync(file + '.json'));
     if (requests - before !== metrics.http_reqs.count) throw new Error('Calibration POST count mismatch');
+    if (awsSustained && name === 'warmup') {
+        // A clean constant-rate k6 warm-up can omit the zero drop counter.
+        const { count, rate } = metrics.http_reqs;
+        if (!Number.isSafeInteger(count) || count < 29700 || count > 30300
+            || !Number.isFinite(rate) || rate < 2970 || rate > 3030
+            || count / rate < 9.9 || count / rate > 10.1
+            || metrics.vus_max.value !== 400 || metrics.iterations.count !== count
+            || metrics.accepted_responses.count !== count || metrics.http_req_failed.value !== 0
+            || (metrics.dropped_iterations && metrics.dropped_iterations.count !== 0)
+            || (metrics.filtered_responses && metrics.filtered_responses.count !== 0)
+            || [metrics.valid_responses, metrics.checks].some(m => m.passes !== count || m.fails !== 0)) {
+            throw new Error('Sustained calibration warm-up failed');
+        }
+    }
 }
 
+if (remote && (awsSustained || directory !== '--print-generator')) {
+    execFileSync(generator, [transport, '--check']);
+}
 if (directory === '--print-generator') {
     console.log(generator);
 } else {
-    if (remote) execFileSync(generator, ['k6/remote.py', '--check']);
     server.listen(remote ? 8074 : 0, address);
     await once(server, 'listening');
     try {
-        await run('warmup', '10s', rates.split(',')[0], '');
-        await run('run-01-summary', '90s', '0', rates);
+        if (sustained) {
+            await run('warmup', '10s', '3000', '');
+            await run('run-01-summary', '1m', process.env.RATE, '');
+        } else {
+            await run('warmup', '10s', rates.split(',')[0], '');
+            await run('run-01-summary', '90s', '0', rates);
+        }
     } finally {
         server.close();
     }

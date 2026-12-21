@@ -394,6 +394,26 @@ The runner builds local images, checks [receiver conformance](tests/conformance/
 
 The runner handles Kafka topic setup, receiver checks and result collation automatically. The [offline fixture checker](tests/conformance/README.md#check-the-fixtures-and-tools), [full-stack smoke test](QUICKSTART.md#automated-test), dependency checker and dashboard builder serve separate tasks.
 
+### Sustained load at 5 ms p99
+
+Use the [local sustained benchmark](docs/BENCHMARK_CONTRACT.md#sustained-load) to find the range where Quarkus JVM, Quarkus Native, Go and Rust first miss a 5 ms p99 target while waiting for Kafka confirmation. Follow the [performance setup](QUICKSTART.md#performance-testing), leave ports 8070–8073 and 9092 free and use a quiet machine. Check the configuration without starting containers or traffic first.
+
+```bash
+BENCHMARK_WORKLOAD=sustained BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
+```
+
+The full campaign can take several hours. It builds local images and creates and removes a separate Compose project and Kafka volume per trial. Leave `COMPOSE_PROJECT_NAME`, `BENCHMARK_SERVICES` and rate or duration overrides unset. To start the campaign, run
+
+```bash
+BENCHMARK_WORKLOAD=sustained scripts/run-benchmark-matrix.sh
+```
+
+Open `campaign.json` in the printed output directory for each receiver's confirmed passing and failing rates. Inspect `trial.json` for each minute's p99, the reason for a miss and the sampled memory and CPU figures. A `HOLD` stops the campaign. Check the trial's `matrix.log` before trying again. Keep the raw output private. This profile runs entirely on the local host.
+
+### Experimental sustained load on AWS
+
+The [two-host sustained benchmark](docs/AWS_SUSTAINED.md) has its own launcher, private results and cleanup command. Preview it offline with `python3 scripts/run-aws-sustained.py`. Calibration and the full campaign require separate, explicit choices. Both incur charges. The [AWS traffic surge benchmark](docs/AWS_LEVEL4.md) retains its own command and schedule.
+
 ### Variable traffic and recovery
 
 After [setup](QUICKSTART.md#performance-testing), run the traffic surge benchmark. k6 schedules new requests independently of response times. The runner calibrates k6, checks conformance and gives each receiver two 10-second warm-ups followed by three 90-second measurements.

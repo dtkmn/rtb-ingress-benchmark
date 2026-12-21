@@ -9,14 +9,16 @@ const VALID_RESPONSES = new Rate('valid_responses');
 
 const BASE_URL = (__ENV.BASE_URL || 'http://localhost:8070').replace(/\/$/, '');
 const TRAFFIC_RATES = __ENV.TRAFFIC_RATES || '';
+const SUSTAINED_MINUTES = __ENV.SUSTAINED_MINUTES || '';
 const VUS = Number(__ENV.VUS || 50);
 const DURATION = __ENV.DURATION || (TRAFFIC_RATES ? '90s' : '30s');
 const RATE = Number(__ENV.RATE || 0);
 const PREALLOCATED_VUS = Number(__ENV.PREALLOCATED_VUS || (TRAFFIC_RATES ? 400 : Math.max(VUS, RATE || VUS)));
 const MAX_VUS = Number(__ENV.MAX_VUS || (TRAFFIC_RATES ? PREALLOCATED_VUS : Math.max(PREALLOCATED_VUS, VUS)));
-const STARTS = TRAFFIC_RATES && new Counter('traffic_starts');
-const START_TIME = TRAFFIC_RATES && new Gauge('traffic_start_ms');
-const UNAVAILABLE = TRAFFIC_RATES && new Counter('http_503');
+const TRACK_STARTS = TRAFFIC_RATES || SUSTAINED_MINUTES;
+const STARTS = TRACK_STARTS && new Counter('traffic_starts');
+const START_TIME = TRACK_STARTS && new Gauge('traffic_start_ms');
+const UNAVAILABLE = TRACK_STARTS && new Counter('http_503');
 const LMT_PERCENT = Number(__ENV.LMT_PERCENT || 0);
 const BLOCKED_IP_PERCENT = Number(__ENV.BLOCKED_IP_PERCENT || 0);
 
@@ -57,6 +59,21 @@ function variablePhases() {
 
 const PHASES = variablePhases();
 
+function sustainedTarget() {
+    if (__ENV.BENCHMARK_AWS_SUSTAINED === undefined) {
+        return /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(BASE_URL);
+    }
+    const ip = __ENV.BENCHMARK_TARGET_IP || '';
+    const octets = ip.split('.').map(Number);
+    if (__ENV.BENCHMARK_AWS_SUSTAINED !== '1' || octets.length !== 4 || octets.join('.') !== ip
+        || !octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return false;
+    const [a, b] = octets;
+    if (!(a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168))) return false;
+    const ports = SUSTAINED_MINUTES === '1' ? [8074] : [8070, 8071, 8072, 8073];
+    if (!SUSTAINED_MINUTES) ports.push(8074); // Both calibration and receiver warm-ups.
+    return ports.some(port => BASE_URL === `http://${ip}:${port}`);
+}
+
 function buildOptions() {
     const base = {
         summaryTrendStats: ['avg', 'min', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
@@ -66,6 +83,31 @@ function buildOptions() {
             valid_responses: ['rate>0.99'],
         },
     };
+
+    if (SUSTAINED_MINUTES || __ENV.BENCHMARK_AWS_SUSTAINED !== undefined) {
+        if (!sustainedTarget() || TRAFFIC_RATES || __ENV.VUS || PREALLOCATED_VUS !== 400 || MAX_VUS !== 400
+            || LMT_PERCENT !== 0 || BLOCKED_IP_PERCENT !== 0
+            || (!SUSTAINED_MINUTES && (DURATION !== '10s' || RATE !== 3000))) {
+            throw new Error('Sustained traffic requires an approved target and unfiltered arrivals with 400 fixed VUs');
+        }
+        base.maxRedirects = 0;
+    }
+    if (SUSTAINED_MINUTES) {
+        if (!['1', '3', '10', '30'].includes(SUSTAINED_MINUTES) || DURATION !== SUSTAINED_MINUTES + 'm'
+            || !Number.isInteger(RATE) || RATE < 3000 || RATE > (SUSTAINED_MINUTES === '1' ? 25000 : 20000)) {
+            throw new Error('Sustained traffic requires a supported duration and rate');
+        }
+        base.thresholds.valid_responses = ['rate==1'];
+        base.thresholds.filtered_responses = ['count==0'];
+        base.thresholds.dropped_iterations = ['count==0'];
+        for (let i = 1; i <= Number(SUSTAINED_MINUTES); i++) {
+            const tag = `{minute:${i}_${RATE}}`;
+            base.thresholds['traffic_starts' + tag] = ['count>0'];
+            for (const metric of ['traffic_start_ms', 'valid_responses', 'accepted_responses', 'http_503', 'http_req_duration']) {
+                base.thresholds[metric + tag] = [];
+            }
+        }
+    }
 
     if (TRAFFIC_RATES) {
         base.thresholds.valid_responses = ['rate==1'];
@@ -142,7 +184,17 @@ function buildPayload() {
 }
 
 export default function () {
-    if (TRAFFIC_RATES) {
+    if (SUSTAINED_MINUTES) {
+        if (exec.scenario.executor !== 'constant-arrival-rate') {
+            exec.test.abort('Sustained traffic requires constant-arrival-rate. Remove k6 scenario overrides');
+        }
+        // Set the tag before dispatch so a late response stays in its original minute.
+        const elapsed = Date.now() - exec.scenario.startTime;
+        const minute = Math.min(Math.floor(elapsed / 60000) + 1, Number(SUSTAINED_MINUTES));
+        exec.vu.metrics.tags.minute = `${minute}_${RATE}`;
+        START_TIME.add(elapsed);
+        STARTS.add(1);
+    } else if (TRAFFIC_RATES) {
         if (exec.scenario.executor !== 'ramping-arrival-rate') {
             exec.test.abort('TRAFFIC_RATES requires ramping-arrival-rate. Remove k6 scenario overrides');
         }
@@ -165,7 +217,7 @@ export default function () {
         ACCEPTED_RESPONSES.add(1);
     } else if (res.status === 204) {
         FILTERED_RESPONSES.add(1);
-    } else if (TRAFFIC_RATES && res.status === 503) {
+    } else if (TRACK_STARTS && res.status === 503) {
         UNAVAILABLE.add(1);
     }
 

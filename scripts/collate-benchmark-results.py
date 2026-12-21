@@ -221,7 +221,7 @@ def inspect_limits(inspect_path: Path) -> dict[str, float]:
     return limits
 
 
-def summarize_stats(stats_path: Path) -> dict[str, float]:
+def summarize_stats(stats_path: Path, *, sustained: bool = False) -> dict[str, float]:
     if not stats_path.exists():
         return {}
 
@@ -248,7 +248,7 @@ def summarize_stats(stats_path: Path) -> dict[str, float]:
     if not cpu_values:
         return {}
 
-    return {
+    stats = {
         "cpu_avg_pct": statistics.fmean(cpu_values),
         "cpu_max_pct": max(cpu_values),
         "mem_avg_bytes": statistics.fmean(mem_values),
@@ -256,6 +256,9 @@ def summarize_stats(stats_path: Path) -> dict[str, float]:
         "mem_limit_bytes": max(mem_limits),
         "pids_max": max(pids_values),
     }
+    if sustained:
+        stats.update(mem_first_bytes=mem_values[0], mem_last_bytes=mem_values[-1], mem_samples=len(mem_values))
+    return stats
 
 
 def cpu_window(prefix: Path, container_id: str) -> dict[str, float]:
@@ -506,6 +509,16 @@ def level4_warmup(directory: Path, service: str) -> int:
     return requests
 
 
+def qualified_start(directory: Path, service: str, before: dict) -> int:
+    """Keep cold conditioning separate from the required 3,000/s warm-up."""
+    condition = json.loads((directory / f"{service}-condition.json").read_text())["metrics"]
+    settled = settled_counts(directory, service, "condition")
+    if (sum(settled.values()) != metric_value(condition, "accepted_responses", "count", math.nan)
+            or settled.keys() != before.keys() or any(before[p] < settled[p] for p in settled)):
+        raise ValueError(f"{service} conditioning does not match admissions")
+    return sum(settled.values()) + level4_warmup(directory, service)
+
+
 def validate_traffic(directory: Path, meta: dict[str, str], *, calibration: bool = False) -> None:
     # Preserve the diagnostic even when overload fails the clean-delivery checks below.
     phases = traffic_rows(directory, meta)
@@ -560,12 +573,13 @@ def service_run_rows(results_dir: Path, meta: dict[str, str] | None = None) -> l
     matrix = meta if "services" in meta or "repeats" in meta else None
     components = ("receiver",) if kafka_enabled_label(meta) == "false" else ("receiver", "kafka")
     counters = meta.get("cpu_method") == "counter-through-settlement"
-    level4 = meta.get("workload") == "level4"
-    if level4 and (not counters or meta.get("delivery_mode") != "confirm"):
-        raise ValueError("Level 4 requires confirm mode and CPU counters through settlement")
+    sustained = meta.get("workload") == "sustained"
+    controlled = sustained or meta.get("workload") == "level4"
+    if controlled and (not counters or meta.get("delivery_mode") != "confirm"):
+        raise ValueError("Controlled workloads require confirm mode and CPU counters through settlement")
 
     for service, run, metrics in run_metrics(results_dir, matrix):
-        if ("traffic_starts" in metrics) != ("traffic_rates" in meta):
+        if ("traffic_starts" in metrics) != (sustained or "traffic_rates" in meta):
             raise ValueError(f"{service} run {run} traffic profile disagrees with run-meta.txt")
         row: dict[str, float | int | str] = {
             "service": service,
@@ -599,13 +613,8 @@ def service_run_rows(results_dir: Path, meta: dict[str, str] | None = None) -> l
             expected = row["accepted_responses"] if "kafka" in components else 0
             if run == 1:
                 warmup = 0
-                if level4:
-                    condition = json.loads((results_dir / f"{service}-condition.json").read_text())["metrics"]
-                    settled = settled_counts(results_dir, service, "condition")
-                    if (sum(settled.values()) != metric_value(condition, "accepted_responses", "count", math.nan)
-                            or settled.keys() != before.keys() or any(before[p] < settled[p] for p in settled)):
-                        raise ValueError(f"{service} conditioning does not match admissions")
-                    warmup = sum(settled.values()) + level4_warmup(results_dir, service)
+                if controlled:
+                    warmup = qualified_start(results_dir, service, before)
                 elif "kafka" in components and meta["warmup_duration"] != "0s":
                     warm = json.loads((results_dir / f"{service}-warmup.json").read_text())["metrics"]
                     warmup = metric_value(warm, "accepted_responses", "count")
@@ -626,7 +635,7 @@ def service_run_rows(results_dir: Path, meta: dict[str, str] | None = None) -> l
             limits = inspect_limits(results_dir / f"{target}-container-inspect.json")
             path = results_dir / f"{service}-run-{run:02d}-{component}-stats.ndjson"
             try:
-                stats = summarize_stats(path)
+                stats = summarize_stats(path, sustained=sustained)
                 if matrix and not stats:
                     raise ValueError("no Docker samples")
                 if counters:
@@ -1110,8 +1119,9 @@ def write_summary_markdown(
 
 def main() -> int:
     calibration = sys.argv[1:2] == ["--calibration"]
-    if len(sys.argv) != (3 if calibration else 2):
-        print("usage: collate-benchmark-results.py [--calibration] <results-dir>", file=sys.stderr)
+    warmup = sys.argv[1:2] == ["--check-warmup"]
+    if len(sys.argv) != (3 if calibration or warmup else 2):
+        print("usage: collate-benchmark-results.py [--calibration|--check-warmup] <results-dir>", file=sys.stderr)
         return 1
 
     results_dir = Path(sys.argv[-1]).resolve()
@@ -1120,13 +1130,19 @@ def main() -> int:
             validate_calibration(results_dir)
             return 0
         meta = load_meta(results_dir / "run-meta.txt")
+        if warmup:
+            service, = meta["services"].split()
+            before = settled_counts(results_dir, service, 0)
+            if sum(before.values()) != qualified_start(results_dir, service, before):
+                raise ValueError(f"{service} warm-up does not match admissions")
+            return 0
         if "traffic_rates" in meta or meta.get("workload") == "level4":
             validate_traffic(results_dir, meta)
         rows = service_run_rows(results_dir, meta)
     except DATA_ERRORS as error:
         print(f"Cannot validate benchmark results in {results_dir}: {error}", file=sys.stderr)
         return 1
-    if "traffic_rates" in meta:
+    if "traffic_rates" in meta or meta.get("workload") == "sustained":
         # Offered traffic fixes the rate. Do not create a capacity leaderboard or site snapshot.
         write_csv(results_dir / "runs.csv", rows)
         return 0
