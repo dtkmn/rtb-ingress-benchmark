@@ -408,7 +408,7 @@ The full campaign can take several hours. It builds local images and creates and
 BENCHMARK_WORKLOAD=sustained scripts/run-benchmark-matrix.sh
 ```
 
-Open `campaign.json` in the printed output directory for each receiver's confirmed passing and failing rates. Inspect `trial.json` for each minute's p99, the reason for a miss and the sampled memory and CPU figures. A `HOLD` stops the campaign. Check the trial's `matrix.log` before trying again. Keep the raw output private. This profile runs entirely on the local host.
+Open `campaign.json` in the printed output directory for each receiver's confirmed passing and failing rates. Inspect `trial.json` for each minute's p99, the reason for a miss and the sampled memory and CPU figures. A `RECEIVER_HOLD` skips that receiver's remaining trials. A `HOLD` stops the whole campaign. For a `PARTIAL` result, check each receiver's status before using its bounds. Keep the raw output private. This profile runs entirely on the local host.
 
 ### Experimental sustained load on AWS
 

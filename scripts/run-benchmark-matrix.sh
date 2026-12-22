@@ -950,10 +950,11 @@ for service in "${SERVICES[@]}"; do
     capture_cpu "$receiver_container_id" "$prefix-receiver-start.json"
 
     status=0
+    measured_status=0
     BASE_URL="$base_url" DURATION="$DURATION" VUS="$VUS" RATE="$RATE" TRAFFIC_RATES="$TRAFFIC_RATES" \
       LMT_PERCENT="$LMT_PERCENT" BLOCKED_IP_PERCENT="$BLOCKED_IP_PERCENT" \
       run_k6 "$prefix-summary.json" 2>&1 \
-      | tee "$prefix.txt" || status=$?
+      | tee "$prefix.txt" || status=$? measured_status=${PIPESTATUS[0]}
 
     if controlled_workload && grep -Eq 'level=(warning|error)|[1-9][0-9]* interrupted iterations' "$prefix.txt"; then
       threshold_status=99
@@ -1012,6 +1013,16 @@ fi
 python3 scripts/collate-benchmark-results.py "$OUT_DIR"
 
 if (( threshold_status != 0 )); then
+  # A sustained trial has one measured window. Only mark its actual k6 threshold
+  # exit after drain, offsets and telemetry passed, with no unrelated log issues.
+  if [[ "$BENCHMARK_WORKLOAD" == sustained-trial && "$measured_status" == 99 ]] &&
+      awk -v drops="thresholds on metrics 'dropped_iterations' have been crossed" '
+        /[1-9][0-9]* interrupted iterations/ { exit 1 }
+        /level=warning/ && !/level=warning msg="Insufficient VUs[,"]/ { exit 1 }
+        /level=error/ && !index($0, drops) { exit 1 }
+      ' "$prefix.txt"; then
+    printf '%s\n' "$measured_status" >"$prefix-matrix.exit"
+  fi
   echo "Traffic missed k6 thresholds. Inspect $OUT_DIR" >&2
   exit "$threshold_status"
 fi

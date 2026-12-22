@@ -54,7 +54,7 @@ The campaign follows the [sustained schedule and scoring rules](BENCHMARK_CONTRA
 
 Keep the printed run ID. Each run has its own directory under `~/.local/state/rtb-ingress-benchmark/aws-sustained/`. Check `runner.log` for progress. After verifying the downloaded evidence, the launcher writes `result.json` with the initial calibration and final status. For a campaign, `campaign.json` contains the trial order and bounds. The private `evidence.tar.gz` archive includes per-trial reports, minute latencies, CPU and memory samples and any failed observations collected before transfer. Keep the archive and `aws.json` private. The launcher does not update the dashboard.
 
-Treat a failed command, missing evidence or `HOLD` as an incomplete qualification. Check the last trial and calibration logs before retrying. The generator has its own machine, but the receiver and Kafka still share the target. Attribute bounds to that setup.
+In a campaign, `RECEIVER_HOLD` skips further trials for that receiver and keeps the other receivers on schedule. The launcher verifies the remaining schedule and evidence before saving a `PARTIAL` result. It exits nonzero so you can review individual outcomes in `campaign.json`. A shared failure such as a failed calibration stops the entire campaign with `HOLD`. Check the archived trial and calibration logs before retrying. The generator has its own machine, but the receiver and Kafka still share the target. Attribute bounds to that setup.
 
 The launcher attempts cleanup on exit. If cleanup is unconfirmed, restore access to the same AWS account and use the same local run record. Replace `RUN_ID` with the printed sustained run ID.
 

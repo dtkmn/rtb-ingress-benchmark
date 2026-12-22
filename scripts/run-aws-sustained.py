@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 from scripts import go_kafka_diagnostic as diagnostic, sustained
 from scripts.aws_sustained import Profile, check_calibration_transport
 from scripts.lib import aws_hosts
-from scripts.lib.sustained_plan import SERVICES, SCOUT_RATES, campaign
+from scripts.lib.sustained_plan import SERVICES, SCOUT_RATES, campaign, campaign_status
 
 HOSTS = aws_hosts.Hosts("RTBSustained", "sustained-")
 OUTPUT = Path.home() / ".local/state/rtb-ingress-benchmark/aws-sustained"
@@ -52,22 +52,26 @@ def verify_campaign(data, profile, root):
         index, row = next(rows, (None, None))
         if not row or any(row[key] != value for key, value in vars(trial).items()):
             raise ValueError("Missing or out-of-order sustained trial")
-        if row["status"] not in ("PASS", "FAIL"):
+        if row["status"] not in ("PASS", "FAIL", "RECEIVER_HOLD"):
             raise ValueError("Unqualified sustained trial")
         name = f"{index:03d}-{trial.stage}-{trial.service}-{trial.rate}"
         if row["directory"] != name:
             raise ValueError("Incorrect trial evidence directory")
         directory = root / name
-        profile.verify_trial(directory, trial)
+        code = 99 if row["status"] == "RECEIVER_HOLD" else 0
+        profile.verify_trial(directory, trial, measured_exit=code)
         recorded = json.loads((directory / "trial.json").read_text())
-        if recorded["status"] != row["status"] or sustained.evaluate(directory, trial, 0) != recorded:
+        if (recorded["status"] != row["status"] or sustained.evaluate(directory, trial, code) != recorded
+                or recorded["reasons"] != row["reasons"]):
             raise ValueError(f"Inconsistent trial evidence for {name}")
         return row["status"]
 
     expected = campaign(replay)
+    status = campaign_status(expected)
     if (next(rows, None) is not None or data["results"] != expected
-            or any(r["status"] not in ("BRACKETED", "LOWER_BOUND", "UPPER_BOUND") for r in expected.values())):
+            or status == "HOLD" or data["status"] != status):
         raise ValueError("Incomplete or inconsistent campaign")
+    return status
 
 
 def verify_diagnostic(data, profile, root):
@@ -107,7 +111,7 @@ def copy_reports(archive, root):
     reports = {"trial.json", "run-meta.txt", "runs.csv"} | calibration
     for service in SERVICES:
         reports.update(f"{service}-{suffix}" for suffix in (
-            "warmup.exit", "run-01-summary.exit", "run-01-summary.json",
+            "warmup.exit", "run-01-summary.exit", "run-01-summary.json", "run-01-matrix.exit",
             "run-01-receiver-start.json", "run-01-receiver-end.json",
             "run-01-kafka-start.json", "run-01-kafka-end.json"))
     go_reports = reports | {"go-receiver-runtime.json", "go-receiver-runtime-validation.json",
@@ -142,8 +146,8 @@ def read_evidence(out, profile, status):
         with tarfile.open(out / "evidence.tar.gz", "r|gz") as archive:
             copy_reports(archive, root)
         result = json.loads((root / "result.json").read_text())
-        expected = "PASS" if profile.mode == "calibration" else "COMPLETE"
-        if result["status"] != expected or any(result[k] != v for k, v in profile.identity.items()):
+        expected = {"calibration": ("PASS",), "campaign": ("COMPLETE", "PARTIAL"), "go-diagnostic": ("COMPLETE",)}
+        if result["status"] not in expected[profile.mode] or any(result[k] != v for k, v in profile.identity.items()):
             raise ValueError("Mismatched AWS sustained result")
         check_calibration_transport(root / "calibration")
         if sustained.calibration(root / "calibration", profile.calibration_rate) != result["calibration"]:
@@ -161,9 +165,12 @@ def read_evidence(out, profile, status):
             data = json.loads(report.read_text())
             if any(data[k] != v for k, v in profile.identity.items()):
                 raise ValueError("Campaign belongs to a different run")
-            verify_campaign(data, profile, root)
+            if verify_campaign(data, profile, root) != result["status"]:
+                raise ValueError("Campaign status differs from the verified outcomes")
             report.rename(out / report.name)
         (root / "result.json").rename(out / "result.json")
+        if result["status"] == "PARTIAL":
+            raise RuntimeError("Campaign PARTIAL. Review per-receiver results in campaign.json.")
 
 
 def benchmark(state, out, tmp):

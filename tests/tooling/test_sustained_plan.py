@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from scripts.lib.sustained_plan import SCOUT_RATES, SERVICES, Trial, campaign
+from scripts.lib.sustained_plan import SCOUT_RATES, SERVICES, Trial, campaign, campaign_status
 
 
 JVM, NATIVE, GO, RUST = SERVICES
@@ -94,6 +94,31 @@ class SustainedPlanTests(unittest.TestCase):
                     self.assertEqual(row["status"], "HOLD")
                     self.assertIsNone(row["lower_rps"])
                     self.assertIsNone(row["upper_rps"])
+
+    def test_receiver_hold_retires_only_that_receiver_at_any_stage(self):
+        for stage, service in zip(("scout", "refine", "confirm", "endurance"), (GO, JVM, NATIVE, RUST)):
+            with self.subTest(stage=stage):
+                calls = []
+
+                def run(trial):
+                    calls.append(trial)
+                    if trial.service == service and trial.stage == stage and (stage != "scout" or trial.rate == 10000):
+                        return "RECEIVER_HOLD"
+                    return verdict(trial, 10000)
+
+                report = campaign(run)
+                self.assertEqual(campaign_status(report), "PARTIAL")
+                row = report[service]
+                self.assertEqual(row["status"], "RECEIVER_HOLD")
+                self.assertEqual([t["stage"] for t in row["trials"] if t["result"] == "RECEIVER_HOLD"], [stage])
+                self.assertEqual(row["trials"][-1]["result"], "RECEIVER_HOLD")
+                self.assertIsNone(row["lower_rps"])
+                # An upper bound already confirmed before endurance stays visible.
+                self.assertEqual(row["upper_rps"], 10312 if stage == "endurance" else None)
+                for other in set(SERVICES) - {service}:
+                    self.assertEqual(report[other]["status"], "BRACKETED")
+                if stage == "scout":
+                    self.assertEqual(calls[18:20], [Trial(s, "scout", 10000, 3, 1) for s in (GO, RUST)])
 
     def test_late_hold_preserves_completed_results_without_assuming_missing_passes(self):
         endurance = []

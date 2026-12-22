@@ -15,7 +15,7 @@ import tempfile
 
 from .lib.run_conformance_gate import GATE_FILES, fingerprint, service_fingerprint
 from .lib.sustained_metrics import P99_LIMIT_MS, assess
-from .lib.sustained_plan import SCOUT_RATES, SERVICES, Trial, campaign
+from .lib.sustained_plan import SCOUT_RATES, SERVICES, Trial, campaign, campaign_status
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,13 +88,19 @@ def calibration(directory, rate):
     return result
 
 
-def resources(directory, trial):
+def resources(directory, trial, *, dropped_window=None):
     # The matrix writes this row only after validating both warm-ups, the final
     # drain, measured HTTP/admission/completion counts and both CPU windows.
     with (directory / "runs.csv").open(newline="") as stream:
         row, = csv.DictReader(stream)
     if row["service"] != trial.service or row["run"] != "1":
         raise ValueError("Unexpected trial identity")
+    if dropped_window is not None:
+        started = sum(m["started"] for m in dropped_window["minutes"])
+        if (any(float(row[k]) != started for k in
+                ("http_reqs_count", "accepted_responses", "admitted", "client_succeeded"))
+                or float(row["dropped_iterations"]) != dropped_window["dropped_iterations"]):
+            raise ValueError("Dropped window disagrees with collated HTTP or Kafka deliveries")
     data = {}
     for component in ("receiver", "kafka"):
         for key in ("cpu_seconds", "cpu_avg_cores", "mem_avg_bytes", "mem_max_bytes",
@@ -131,15 +137,21 @@ def evaluate(directory, trial, exit_code):
         check = directory / "calibration"
         if (check / "calibration-run-01-summary.json").exists():
             result["calibration"] = calibration(check, (5 * trial.rate + 3) // 4)
-        if exit_code != 0:
+        # A threshold exit alone cannot distinguish measured drops from
+        # failed prerequisites or warnings. Require completed matrix checks.
+        isolated = (trial.stage != "diagnostic" and exit_code == 99 and result.get("drops_only")
+                    and (directory / f"{trial.service}-run-01-matrix.exit").read_text().strip() == "99")
+        if exit_code != 0 and not isolated:
             raise ValueError(f"Matrix exit {exit_code}. Check matrix.log for failed prerequisites or delivery")
         if not measured.exists() or "calibration" not in result:
             raise ValueError("Missing k6 or calibration summary")
-        resource = resources(directory, trial)
+        resource = resources(directory, trial, dropped_window=result if isolated else None)
         result["resources"] = resource
         if (resource["kafka_cpu_avg_cores"] >= 1.8 or resource["kafka_mem_max_bytes"] >= 0.95 * 2**30
                 or (resource["kafka_throttled_seconds"] or 0) >= 0.01 * trial.minutes * 60):
             raise ValueError("Kafka reached the CPU or memory guard. Attribution is uncertain")
+        if isolated:
+            result["status"] = "RECEIVER_HOLD"
     except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError) as error:
         result["status"] = "HOLD"
         result["reasons"].append(str(error))
@@ -210,8 +222,8 @@ def run_campaign(base, output, *, external=None):
             with (directory / "matrix.log").open("w") as log:
                 code = execute(env, log, trial.minutes)
             result = evaluate(directory, trial, code)
-            if external and code == 0:
-                external.verify_trial(directory, trial)
+            if external and (code == 0 or result["status"] == "RECEIVER_HOLD"):
+                external.verify_trial(directory, trial, measured_exit=code)
             if snapshot() != protocol["inputs"]:
                 result["status"] = "HOLD"
                 result["reasons"].append("Benchmark inputs changed during measurement")
@@ -228,10 +240,13 @@ def run_campaign(base, output, *, external=None):
 
     outcomes = campaign(run)
     protocol["results"] = outcomes
+    status = protocol["status"] = campaign_status(outcomes)
     save(path, protocol)
     for service, row in outcomes.items():
         print(service, row["status"], "passing", row["lower_rps"], "failing", row["upper_rps"])
-    return int(any(row["status"] in ("HOLD", "INCONCLUSIVE", "ENDURANCE_FAILED") for row in outcomes.values()))
+    print("Campaign", status, flush=True)
+    # A partial schedule must reach the controller for independent replay.
+    return int(status == "HOLD" or (not external and status == "PARTIAL"))
 
 
 def pin_socket(base):

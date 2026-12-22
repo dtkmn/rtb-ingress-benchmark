@@ -44,7 +44,7 @@ class Profile:
         return dict(profile=name, generator="external", mode=self.mode, run=self.run,
                     revision=self.revision, vus=400, p99_ms=sustained.P99_LIMIT_MS)
 
-    def verify_trial(self, directory, trial, *, linger=None):
+    def verify_trial(self, directory, trial, *, linger=None, measured_exit=0):
         meta = dict(line.split("=", 1) for line in (directory / "run-meta.txt").read_text().splitlines())
         expected = dict(workload="sustained", profile=self.identity["profile"], generator="external",
                         git_dirty="false", git_sha=self.revision, services=trial.service, repeats="1",
@@ -59,8 +59,10 @@ class Profile:
         if any(meta.get(k) != v for k, v in expected.items()):
             raise ValueError("Incorrect AWS sustained run metadata")
         check_calibration_transport(directory / "calibration")
-        for suffix in ("warmup", "run-01-summary"):
-            if (directory / f"{trial.service}-{suffix}.exit").read_text().strip() != "0":
+        if measured_exit != 0 and not (self.mode == "campaign" and measured_exit == 99):
+            raise ValueError("Unexpected remote trial exit")
+        for suffix, code in (("warmup", 0), ("run-01-summary", measured_exit)):
+            if (directory / f"{trial.service}-{suffix}.exit").read_text().strip() != str(code):
                 raise ValueError("Remote receiver window did not qualify")
         if self.mode == "go-diagnostic":
             verify_go_delivery(directory)
@@ -155,7 +157,8 @@ def run(profile, target, generator, output):
     code = runner(base, output, external=profile)
     verify_checkout(profile)
     if code == 0:
-        result["status"] = "COMPLETE"
+        result["status"] = (json.loads((output / "campaign.json").read_text())["status"]
+                            if profile.mode == "campaign" else "COMPLETE")
         sustained.save(path, result)
     return code
 

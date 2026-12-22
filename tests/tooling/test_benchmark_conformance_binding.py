@@ -156,7 +156,7 @@ if name == 'python3':
             event('check_warmup'); sys.exit(int(os.getenv('BINDING_WARMUP_EXIT', '0')))
         if '--calibration' in args:
             event('calibration_check'); sys.exit(int(os.getenv('BINDING_CALIBRATION_EXIT', '0')))
-        event('collate'); sys.exit(0)
+        event('collate'); sys.exit(int(os.getenv('BINDING_COLLATE_EXIT', '0')))
     os.execv(os.environ['BINDING_REAL_PYTHON'], [os.environ['BINDING_REAL_PYTHON'], *args])
 elif name == 'git':
     if args and args[0] == 'rev-parse': print('a' * 40)
@@ -234,7 +234,7 @@ elif name == 'ssh':
               valid_responses=checks, checks=checks))))
     else:
         print('{"metrics":{"http_reqs":{"count":0}}}')
-    if ':8072 ' in script and 'DURATION=90s' in script: sys.exit(int(result))
+    if ':8072 ' in script and 'DURATION=10s' not in script: sys.exit(int(result))
 elif name == 'k6':
     event('k6', base_url=os.environ['BASE_URL'], warmup='--quiet' in args, gomaxprocs=os.environ.get('GOMAXPROCS'),
           sustained=os.getenv('SUSTAINED_MINUTES'),
@@ -243,6 +243,9 @@ elif name == 'k6':
         import time
         time.sleep(0.3)  # Let the failed collector exit before the simulated run finishes.
     if '--summary-export' in args: Path(args[args.index('--summary-export')+1]).write_text('{}')
+    if os.getenv('SUSTAINED_MINUTES'):
+        print(os.getenv('BINDING_MEASURED_LOG', ''))
+        sys.exit(int(os.getenv('BINDING_MEASURED_EXIT', '0')))
     if '--quiet' not in args: sys.exit(int(os.getenv('BINDING_K6_EXIT', '0')))
 else:
     raise RuntimeError('Unexpected stub command: ' + name)
@@ -416,6 +419,33 @@ require('node:module').syncBuiltinESMExports();
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(sum(e['kind'] == 'k6' for e in calls), runs)
                 self.assertFalse(any(e['kind'] in ('collate', 'ssh') for e in calls))
+
+    def test_sustained_marks_only_measured_thresholds_after_successful_collation(self):
+        workload = dict(BENCHMARK_WORKLOAD='sustained-trial', WARMUP_DURATION='10s', RATE='10000',
+                        DURATION='3m', COMPOSE_PROJECT_NAME='rtb-sustained-' + 'b' * 24)
+        drops = ('level=warning msg="Insufficient VUs, reached 400 active VUs and cannot initialize more"\n'
+                 'level=error msg="thresholds on metrics \'dropped_iterations\' have been crossed"\n')
+        for code, log, collate, eligible in (
+                ('99', drops, '0', True), ('99', drops, '99', False),
+                ('0', drops, '0', False), ('99', drops + '1 interrupted iterations', '0', False),
+                ('99', drops + 'level=warning msg="Request failed"', '0', False),
+                ('99', drops + 'level=error msg="connection closed"', '0', False)):
+            with self.subTest(code=code, log=log, collate=collate):
+                result, calls, output, _ = self.run_matrix(strict=True, workload=dict(
+                    workload, BINDING_MEASURED_EXIT=code, BINDING_MEASURED_LOG=log, BINDING_COLLATE_EXIT=collate))
+                self.assertEqual(result.returncode, 99, result.stdout + result.stderr)
+                self.assertIn(dict(kind='collate'), calls)
+                marker = output / 'go-receiver-run-01-matrix.exit'
+                self.assertEqual(marker.read_text().strip() if marker.exists() else None, '99' if eligible else None)
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for offline calibration')
+    def test_aws_threshold_marker_is_exclusive_to_the_sustained_campaign(self):
+        for workload in (AWS_TRIAL, AWS_GO):
+            with self.subTest(workload=workload):
+                result, _, output, _ = self.run_matrix(strict=True, workload=dict(workload, BINDING_SSH_RESULT='99'))
+                self.assertEqual(result.returncode, 99, result.stdout + result.stderr)
+                self.assertEqual((output / 'go-receiver-run-01-summary.exit').read_text().strip(), '99')
+                self.assertEqual((output / 'go-receiver-run-01-matrix.exit').exists(), workload == AWS_TRIAL)
 
     def assert_aws_trial(self, workload, *, calibration_rate, compose_suffix=''):
         result, calls, output, _ = self.run_matrix(strict=True, cached=False, workload=workload)

@@ -140,13 +140,14 @@ class AwsSustainedTests(unittest.TestCase):
             measure.assert_not_called()
 
     def add_campaign(self, reports, profile, variant):
-        # A miss at 3,000/s on all four receivers requires all upper-bound confirmations.
+        # Miss the first rate and confirm each upper bound unless a receiver is held.
         observations = []
 
         def classify(trial):
             service = trial.service
             name = f"{len(observations)+1:03d}-{trial.stage}-{service}-{trial.rate}"
-            observations.append(dict(vars(trial), status="FAIL", directory=name))
+            dropped = service == "go-receiver" and variant.startswith("isolated")
+            status = "RECEIVER_HOLD" if dropped else "FAIL"
             directory = self.root / variant / name
             directory.mkdir()
             measured = summary(trial.rate, trial.minutes)
@@ -158,6 +159,12 @@ class AwsSustainedTests(unittest.TestCase):
             files = {key: value for key, value in reports.items() if key.startswith("calibration/")}
             files.update({"run-meta.txt": meta, f"{service}-run-01-summary.json": measured,
                           f"{service}-warmup.exit": 0, f"{service}-run-01-summary.exit": 0})
+            if dropped:
+                measured["metrics"]["dropped_iterations"]["count"] = 1
+                row.update(accepted_responses=row["http_reqs_count"], admitted=row["http_reqs_count"],
+                           client_succeeded=row["http_reqs_count"], dropped_iterations=1)
+                files[f"{service}-run-01-summary.exit"] = 99
+                files[f"{service}-run-01-matrix.exit"] = 99
             for component in ("kafka", "receiver"):
                 for field in ("cpu_seconds", "cpu_avg_cores", "mem_avg_bytes", "mem_max_bytes",
                               "mem_first_bytes", "mem_last_bytes", "mem_samples"):
@@ -169,24 +176,32 @@ class AwsSustainedTests(unittest.TestCase):
                 path = directory / key
                 path.parent.mkdir(exist_ok=True)
                 path.write_text(value if isinstance(value, str) else json.dumps(value))
-            files["trial.json"] = sustained.evaluate(directory, trial, 0)
-            self.assertEqual(files["trial.json"]["status"], "FAIL")
+            files["trial.json"] = sustained.evaluate(directory, trial, 99 if dropped else 0)
+            self.assertEqual(files["trial.json"]["status"], status)
+            observations.append(dict(vars(trial), status=status, directory=name, reasons=files["trial.json"]["reasons"]))
+            if dropped and variant == "isolated-wrong-exit":
+                files[f"{service}-run-01-summary.exit"] = 0
+            if dropped and variant == "isolated-no-marker":
+                del files[f"{service}-run-01-matrix.exit"]
             if len(observations) == 1:
                 if variant == "missing-trial":
                     del files["trial.json"]
                 elif variant == "changed-minute":
                     measured["metrics"]["http_req_duration{minute:1_3000}"]["p(99)"] = 4
             reports.update({f"{name}/{key}": value for key, value in files.items()})
-            return "FAIL"
+            return status
 
         outcomes = campaign(classify)
-        if variant == "partial":
+        if variant in ("truncated", "isolated-truncated"):
             observations.pop()
-        reports["campaign.json"] = dict(profile.identity, observations=observations, results=outcomes,
+        status = "PARTIAL" if variant.startswith("isolated") else "COMPLETE"
+        reports["result.json"]["status"] = "COMPLETE" if variant == "isolated-overclaim" else status
+        reports["campaign.json"] = dict(profile.identity, observations=observations, results=outcomes, status=status,
                                         services=SERVICES, scout_rates=SCOUT_RATES)
 
     def test_evidence_bound_to_run_calibration_and_complete_schedule(self):
-        campaigns = ("campaign", "partial", "missing-trial", "changed-minute")
+        campaigns = ("campaign", "truncated", "missing-trial", "changed-minute", "isolated", "isolated-wrong-exit",
+                     "isolated-no-marker", "isolated-truncated", "isolated-overclaim")
         for variant in (*campaigns, "calibration", "wrong-id", "count", "failed"):
             with self.subTest(variant=variant):
                 out = self.root / variant
@@ -201,7 +216,6 @@ class AwsSustainedTests(unittest.TestCase):
                 if variant == "wrong-id":
                     result["run"] = "c" * 24
                 if profile.mode == "campaign":
-                    result["status"] = "COMPLETE"
                     self.add_campaign(reports, profile, variant)
                 with tarfile.open(out / "evidence.tar.gz", "w:gz") as archive:
                     for name, body in reports.items():
@@ -212,6 +226,13 @@ class AwsSustainedTests(unittest.TestCase):
                 if variant in ("campaign", "calibration"):
                     launcher.read_evidence(out, profile, 0)
                     self.assertTrue((out / "result.json").is_file())
+                elif variant == "isolated":
+                    with self.assertRaisesRegex(RuntimeError, "PARTIAL"):
+                        launcher.read_evidence(out, profile, 0)
+                    self.assertEqual(json.loads((out / "result.json").read_text())["status"], "PARTIAL")
+                    rows = json.loads((out / "campaign.json").read_text())["results"]
+                    self.assertEqual(rows["go-receiver"]["status"], "RECEIVER_HOLD")
+                    self.assertEqual(rows["rust-receiver"]["upper_rps"], 3000)
                 else:
                     with self.assertRaises((OSError, ValueError, RuntimeError)):
                         launcher.read_evidence(out, profile, 99 if variant == "failed" else 0)

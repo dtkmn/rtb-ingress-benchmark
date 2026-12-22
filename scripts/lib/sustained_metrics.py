@@ -57,14 +57,13 @@ def assess(summary: dict, rate: int, minutes: int) -> dict:
     """Distinguish a measured miss from missing evidence or an unachieved load."""
     rows, holds, failures = [], [], []
     dropped = None
+    drops_only = False
     try:
         if (type(minutes) is not int or minutes not in (1, 3, 10, 30)
                 or type(rate) is not int or not 3000 <= rate <= (25000 if minutes == 1 else 20000)):
             raise ValueError("invalid sustained rate or duration")
         metrics = summary["metrics"]
         dropped = _count(metrics, "dropped_iterations")
-        if dropped:
-            holds.append(f"k6 dropped {dropped} iterations")
         if any(_count(metrics, "vus_max", field) != 400 for field in ("value", "min", "max")):
             holds.append("expected a fixed pool of 400 VUs")
         for minute in range(1, minutes + 1):
@@ -107,8 +106,17 @@ def assess(summary: dict, rate: int, minutes: int) -> dict:
         # Completion time can include graceful shutdown, but cannot end early.
         if http_rate <= 0 or started / http_rate * 1000 + 1 < minutes * 60000:
             holds.append("incomplete k6 duration")
+        # Drops never qualify for scoring. Distinguish a cleanly accounted
+        # window from a timing, control, HTTP or counter failure without
+        # parsing reason strings. A latency miss may accompany the drops.
+        planned = rate * minutes * 60
+        drops_only = (bool(dropped) and not holds and accepted == started and failed == 0
+                      and abs(started + dropped - planned) * 100 <= planned)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
         holds.append(f"missing or malformed sustained evidence: {exc}")
 
+    if dropped:
+        holds.insert(0, f"k6 dropped {dropped} iterations")
     return {"status": "HOLD" if holds else "FAIL" if failures else "PASS",
-            "reasons": holds + failures, "dropped_iterations": dropped, "minutes": rows}
+            "reasons": holds + failures, "dropped_iterations": dropped, "minutes": rows,
+            "drops_only": drops_only}

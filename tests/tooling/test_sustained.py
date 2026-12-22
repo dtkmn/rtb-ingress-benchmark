@@ -84,7 +84,7 @@ class CampaignTests(unittest.TestCase):
                              [env["COMPOSE_PROJECT_NAME"], "rtb-f5-abcdef012345"])
             self.assertTrue(all(c.args[0][-2:] == ["down", "--volumes"] for c in run.call_args_list))
 
-    def matrix_evidence(self):
+    def matrix_evidence(self, drops=0):
         # Use the real collator to exercise both warm-up counts, CPU accounting and drain.
         directory = self.directory
         (directory / "run-meta.txt").write_text(
@@ -105,7 +105,9 @@ class CampaignTests(unittest.TestCase):
             "accepted_responses": {"count": 30000}, "vus_max": {"value": 400},
             "http_req_failed": {"value": 0}, "checks": {"passes": 30000, "fails": 0},
             "valid_responses": {"passes": 30000, "fails": 0}}})
-        write("go-receiver-run-01-summary", summary())
+        measured = summary()
+        measured["metrics"]["dropped_iterations"]["count"] = drops
+        write("go-receiver-run-01-summary", measured)
         for name, count in (("condition", 28000), ("run-00", 58000), ("run-01", 598000)):
             write(f"go-receiver-{name}-settled", [dict(
                 admitted=count, admission_candidates=count, client_succeeded=count,
@@ -150,3 +152,27 @@ class CampaignTests(unittest.TestCase):
                 self.assertEqual(sustained.evaluate(self.directory, self.trial, 0)["status"], "HOLD")
         (self.directory / "runs.csv").unlink()
         self.assertEqual(sustained.evaluate(self.directory, self.trial, 0)["status"], "HOLD")
+
+    def test_drops_require_complete_evidence_before_retiring_one_receiver(self):
+        self.matrix_evidence(drops=1)
+        directory, trial = self.directory, self.trial
+        self.assertEqual(sustained.evaluate(directory, trial, 99)["status"], "HOLD")
+        (directory / "go-receiver-run-01-matrix.exit").write_text("99\n")
+        result = sustained.evaluate(directory, trial, 99)
+        self.assertEqual(result["status"], "RECEIVER_HOLD", result["reasons"])
+        self.assertEqual(result["load_status"], "HOLD")
+        self.assertEqual(result["dropped_iterations"], 1)
+        self.assertEqual(sustained.evaluate(directory, trial, 0)["status"], "HOLD")
+        with patch.object(sustained, "resources", return_value=result["resources"] | {"kafka_cpu_avg_cores": 1.8}):
+            self.assertEqual(sustained.evaluate(directory, trial, 99)["status"], "HOLD")
+        path = directory / "go-receiver-run-01-summary.json"
+        window = json.loads(path.read_text())
+        for field, key, value in (("dropped_iterations", "count", 2), ("vus_max", "min", 399),
+                                  ("traffic_start_ms{minute:2_3000}", "max", 119000)):
+            with self.subTest(field=field):
+                metrics = window["metrics"] | {field: window["metrics"][field] | {key: value}}
+                path.write_text(json.dumps({"metrics": metrics}))
+                self.assertEqual(sustained.evaluate(directory, trial, 99)["status"], "HOLD")
+        path.write_text(json.dumps(window))
+        (directory / "calibration/calibration-run-01-summary.count").write_text("224999")
+        self.assertEqual(sustained.evaluate(directory, trial, 99)["status"], "HOLD")
