@@ -16,6 +16,9 @@ else:
 def endpoints():
     if os.environ.get("BENCHMARK_AWS_SUSTAINED") != "1" or "BENCHMARK_K6_BIN" in os.environ:
         raise ValueError("Set BENCHMARK_AWS_SUSTAINED=1 and leave BENCHMARK_K6_BIN unset")
+    mode = (os.environ.get("BENCHMARK_WORKLOAD"), os.environ.get("BENCHMARK_AWS_GO_DIAGNOSTIC"))
+    if mode not in (("sustained-trial", None), ("go-kafka-trial", "1")):
+        raise ValueError("Expected either the sustained trial or the explicit Go diagnostic")
     host = private_ip("BENCHMARK_K6_HOST")
     target = private_ip("BENCHMARK_TARGET_IP")
     if host == target:
@@ -31,9 +34,15 @@ def window(port):
         raise ValueError("Expected a sustained receiver or calibration port and fixed traffic controls")
     duration, rate = os.environ["DURATION"], os.environ["RATE"]
     minutes = os.environ.get("SUSTAINED_MINUTES")
+    diagnostic = os.environ.get("BENCHMARK_WORKLOAD") == "go-kafka-trial"
+    if diagnostic and port not in ("8072", "8074"):
+        raise ValueError("The Go diagnostic can target only Go or the counting responder")
     if minutes is None and (duration, rate) == ("10s", "3000"):
         return duration, rate, "", 10
-    if port == "8074":
+    if diagnostic:
+        allowed_minutes = ("1",) if port == "8074" else ("3",)
+        minimum = maximum = 12500 if port == "8074" else 10000
+    elif port == "8074":
         allowed_minutes, minimum, maximum = ("1",), 3750, 25000
     else:
         allowed_minutes, minimum, maximum = ("3", "10", "30"), 3000, 20000

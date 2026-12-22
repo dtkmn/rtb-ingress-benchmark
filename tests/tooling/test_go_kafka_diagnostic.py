@@ -18,6 +18,33 @@ else:
     from test_sustained_metrics import summary
 
 
+def write_diagnostic_trial(env):
+    directory = Path(env['OUT_DIR'])
+    calibration = directory / 'calibration'
+    calibration.mkdir()
+    sustained.save(calibration / 'calibration-run-01-summary.json', summary(12500, 1))
+    (calibration / 'calibration-run-01-summary.count').write_text('750000')
+    baseline = env['BENCHMARK_KAFKA_LINGER_MS'] == '0'
+    controls = dict(batch_timeout_ns=1 if baseline else 1_000_000, batch_max_records=100,
+                    batch_bytes=131072, acks=1, max_attempts=1)
+    runtime = dict(telemetry={'kafka_diagnostics': True}, runtime={'http_parallelism': {'effective': 1}},
+                   producer=dict(instances=1, controls={k: dict(effective=v) for k, v in controls.items()}))
+    sustained.save(directory / 'go-receiver-runtime.json', [runtime])
+    measured = summary(10000)
+    if baseline:
+        measured['metrics']['http_req_duration{minute:2_10000}']['p(99)'] = 5.001
+        # Same scheduled starts but the last requests take longer to finish.
+        measured['metrics']['http_reqs']['rate'] = 9000
+    sustained.save(directory / 'go-receiver-run-01-summary.json', measured)
+    for index, records in enumerate((60000, 1860000)):
+        batches = records // 10
+        state = snapshot([], ([records, 0, 0], records * 50_000), ([batches, 0, 0], batches * 80_000))
+        state.update(client_succeeded=records, admission_candidates=records, admitted=records,
+                     http_statuses={'200': records})
+        state['kafka_diagnostics']['batch_records'][10] = batches
+        sustained.save(directory / f'go-receiver-run-0{index}-settled.json', [state])
+
+
 class GoDiagnosticTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -28,30 +55,7 @@ class GoDiagnosticTests(unittest.TestCase):
     def fixture(self, env, log, minutes):
         self.launched.append(env)
         self.assertEqual(minutes, 3)
-        directory = Path(env['OUT_DIR'])
-        calibration = directory / 'calibration'
-        calibration.mkdir()
-        sustained.save(calibration / 'calibration-run-01-summary.json', summary(12500, 1))
-        (calibration / 'calibration-run-01-summary.count').write_text('750000')
-        baseline = env['BENCHMARK_KAFKA_LINGER_MS'] == '0'
-        controls = dict(batch_timeout_ns=1 if baseline else 1_000_000, batch_max_records=100,
-                        batch_bytes=131072, acks=1, max_attempts=1)
-        runtime = dict(runtime={'http_parallelism': {'effective': 1}},
-                       producer=dict(instances=1, controls={k: dict(effective=v) for k, v in controls.items()}))
-        sustained.save(directory / 'go-receiver-runtime.json', [runtime])
-        measured = summary(10000)
-        if baseline:
-            measured['metrics']['http_req_duration{minute:2_10000}']['p(99)'] = 5.001
-            # Same scheduled starts but the last requests take longer to finish.
-            measured['metrics']['http_reqs']['rate'] = 9000
-        sustained.save(directory / 'go-receiver-run-01-summary.json', measured)
-        for index, records in enumerate((60000, 1860000)):
-            batches = records // 10
-            state = snapshot([], ([records, 0, 0], records * 50_000), ([batches, 0, 0], batches * 80_000))
-            state.update(client_succeeded=records, admission_candidates=records, admitted=records,
-                         http_statuses={'200': records})
-            state['kafka_diagnostics']['batch_records'][10] = batches
-            sustained.save(directory / f'go-receiver-run-0{index}-settled.json', [state])
+        write_diagnostic_trial(env)
         return 0
 
     def exercise(self, launch):

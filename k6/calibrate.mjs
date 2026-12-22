@@ -10,20 +10,24 @@ const rates = process.env.TRAFFIC_RATES;
 const remote = 'BENCHMARK_K6_HOST' in process.env || 'BENCHMARK_TARGET_IP' in process.env;
 const sustained = process.env.SUSTAINED_MINUTES;
 const sustainedTrial = process.env.BENCHMARK_WORKLOAD === 'sustained-trial';
+const goTrial = process.env.BENCHMARK_WORKLOAD === 'go-kafka-trial';
 const awsSustained = process.env.BENCHMARK_AWS_SUSTAINED === '1';
+if (process.env.BENCHMARK_AWS_GO_DIAGNOSTIC !== (awsSustained && goTrial ? '1' : undefined)) {
+    throw new Error('The AWS Go diagnostic requires the dedicated Go trial and sustained transport');
+}
 if (awsSustained) {
-    if (!remote || !sustainedTrial || 'BENCHMARK_K6_BIN' in process.env
+    if (!remote || !(sustainedTrial || goTrial) || 'BENCHMARK_K6_BIN' in process.env
         || (!sustained && directory !== '--print-generator')) {
         throw new Error('Sustained calibration needs separate hosts, the sustained trial and no generator override');
     }
-} else if ('BENCHMARK_AWS_SUSTAINED' in process.env || (remote && (sustained || sustainedTrial))) {
+} else if ('BENCHMARK_AWS_SUSTAINED' in process.env || (remote && (sustained || sustainedTrial || goTrial))) {
     throw new Error('Sustained calibration on separate hosts requires BENCHMARK_AWS_SUSTAINED=1');
 }
 const transport = awsSustained ? 'k6/remote_sustained.py' : 'k6/remote.py';
 if (sustained) {
     const rate = Number(process.env.RATE);
     if (rates || sustained !== '1' || process.env.DURATION !== '1m'
-        || !Number.isInteger(rate) || rate < 3750 || rate > 25000
+        || !Number.isInteger(rate) || rate < 3750 || rate > 25000 || (goTrial && rate !== 12500)
         || process.env.PREALLOCATED_VUS !== '400' || process.env.MAX_VUS !== '400') {
         throw new Error('Sustained calibration requires one minute at 125% load and 400 fixed VUs');
     }

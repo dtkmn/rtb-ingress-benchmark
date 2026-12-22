@@ -139,7 +139,7 @@ case "$BENCHMARK_WORKLOAD" in
     if [[ "$BENCHMARK_WORKLOAD" == go-kafka-trial ]]; then
       [[ "${SERVICES[0]}" == go-receiver && "$RATE" == 10000 && "$DURATION" == 3m &&
          "$BENCHMARK_KAFKA_LINGER_MS" =~ ^[01]$ ]] ||
-        fail_guardrail "Use python3 -m scripts.go_kafka_diagnostic for the local 0/1 ms comparison"
+        fail_guardrail "Go diagnostics require only go-receiver at 10000/s for 3m with 0 or 1 ms linger"
     fi
     ;;
   level4)
@@ -335,10 +335,17 @@ generator_bin=k6
 remote_generator=false
 remote_script=k6/remote.py
 aws_sustained=false
-if [[ -n "${BENCHMARK_AWS_SUSTAINED+x}" ]]; then
-  [[ "$BENCHMARK_WORKLOAD" == sustained-trial && "$BENCHMARK_AWS_SUSTAINED" == 1 &&
+if [[ -n "${BENCHMARK_AWS_SUSTAINED+x}${BENCHMARK_AWS_GO_DIAGNOSTIC+x}" ]]; then
+  [[ "$sustained_trial" == true && "${BENCHMARK_AWS_SUSTAINED:-}" == 1 &&
      -n "${BENCHMARK_K6_HOST:-}" && -n "${BENCHMARK_TARGET_IP:-}" ]] ||
     fail_guardrail "Use the separate AWS sustained launcher with two private hosts"
+  aws_profile=aws-sustained
+  if [[ "$BENCHMARK_WORKLOAD" == go-kafka-trial ]]; then
+    require_value BENCHMARK_AWS_GO_DIAGNOSTIC "${BENCHMARK_AWS_GO_DIAGNOSTIC:-}" 1 "the AWS Go diagnostic"
+    aws_profile=aws-go-diagnostic
+  elif [[ -n "${BENCHMARK_AWS_GO_DIAGNOSTIC+x}" ]]; then
+    fail_guardrail "The AWS Go diagnostic cannot run as an ordinary sustained trial"
+  fi
   aws_sustained=true
   remote_script=k6/remote_sustained.py
 fi
@@ -832,7 +839,7 @@ if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
 elif [[ "$sustained_trial" == true ]]; then
   printf 'workload=%s\nwarmup_count=2\nwarmup_rate=3000\npreallocated_vus=400\nmax_vus=400\np99_ms=5\n' "${BENCHMARK_WORKLOAD%-trial}" >>"$OUT_DIR/run-meta.txt"
   if [[ "$aws_sustained" == true ]]; then
-    printf 'generator=external\nprofile=aws-sustained\n' >>"$OUT_DIR/run-meta.txt"
+    printf 'generator=external\nprofile=%s\n' "$aws_profile" >>"$OUT_DIR/run-meta.txt"
     [[ "$GIT_DIRTY" == false ]] || fail_guardrail "AWS sustained trials require a clean revision"
   else
     sustained_calibration

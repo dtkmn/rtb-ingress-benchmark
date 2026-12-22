@@ -1,4 +1,4 @@
-"""Exercise both sustained commands without networking, cloud accounts or workloads."""
+"""Exercise sustained commands without networking, cloud accounts or workloads."""
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import importlib.util
 import io
@@ -51,7 +51,10 @@ class AwsSustainedTests(unittest.TestCase):
     def test_offline_preview_and_rejected_commands_never_provision(self):
         self.invoke()
         self.assertIn("Offline preview", self.stdout.getvalue())
-        for args in (("--run",), ("--run-campaign", "--run-calibration"), ("--cleanup", "../other")):
+        self.assertIn("--run-go-diagnostic", self.stdout.getvalue())
+        for args in (("--run",), ("--run-campaign", "--run-calibration"), ("--cleanup", "../other"),
+                     ("--run-go",), ("--run-go-diagnostic", "--run-campaign"),
+                     ("--run-go-diagnostic", "--cleanup", RUN)):
             with self.subTest(args=args), self.assertRaises((SystemExit, ValueError)):
                 self.invoke(*args)
         self.assertFalse(list(self.root.iterdir()))
@@ -63,21 +66,24 @@ class AwsSustainedTests(unittest.TestCase):
         self.cloud.return_value = {"Account": "test"}
         with patch.object(launcher, "benchmark", side_effect=KeyboardInterrupt), \
                 patch.object(launcher.HOSTS, "cleanup") as cleanup:
-            with self.assertRaises(KeyboardInterrupt):
-                self.invoke("--run-calibration")
-            state, = cleanup.call_args.args
-            self.assertEqual(state["mode"], "calibration")
-            self.assertEqual(state["purpose"], "RTBSustained")
-            record = self.root / state["run"] / "aws.json"
-            self.assertEqual(json.loads(record.read_text()), state)
-            self.invoke("--cleanup", state["run"])
-            record.write_text(json.dumps(state | {"purpose": "RTBLevel4"}))
-            with self.assertRaises(ValueError):
+            for mode in ("calibration", "go-diagnostic"):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.invoke("--run-" + mode)
+                state, = cleanup.call_args.args
+                self.assertEqual(state["mode"], mode)
+                self.assertEqual(state["purpose"], "RTBSustained")
+                record = self.root / state["run"] / "aws.json"
+                self.assertEqual(json.loads(record.read_text()), state)
                 self.invoke("--cleanup", state["run"])
-            self.assertEqual(cleanup.call_count, 2)
+                record.write_text(json.dumps(state | {"purpose": "RTBLevel4"}))
+                with self.assertRaises(ValueError):
+                    self.invoke("--cleanup", state["run"])
+                self.assertEqual(cleanup.call_count, 2)
+                cleanup.reset_mock()
 
     def test_only_the_requested_mode_and_ports_are_launched(self):
-        for mode, ports, budget in (("calibration", "8074", 70), ("campaign", "8070-8074", 960)):
+        for mode, ports, budget in (("calibration", ["8074"], 70), ("campaign", ["8070-8074"], 960),
+                                    ("go-diagnostic", ["8072", "8074"], 150)):
             with self.subTest(mode=mode):
                 state = dict(run=RUN, revision=REVISION, mode=mode, operator="192.0.2.8")
                 out = self.root / mode
@@ -96,7 +102,8 @@ class AwsSustainedTests(unittest.TestCase):
                     self.assertIn("tar -C /home/ubuntu -czf - aws-sustained", run.call_args.args[0])
                     self.assertEqual(read.call_args.args[-1], 99)
                     self.assertEqual([(c.args[2], c.args[6], c.args[8]) for c in self.cloud.call_args_list],
-                                     [("generator", "22", "10.0.0.2/32"), ("target", ports, "10.0.0.3/32"),
+                                     [("generator", "22", "10.0.0.2/32"),
+                                      *(("target", port, "10.0.0.3/32") for port in ports),
                                       ("target", "22", "192.0.2.8/32")])
                 self.cloud.reset_mock()
 
@@ -104,22 +111,23 @@ class AwsSustainedTests(unittest.TestCase):
         def command(args, **kwargs):
             if args[0] == "node":
                 env = kwargs["env"]
-                self.assertEqual((env["RATE"], env["MAX_VUS"], env["PREALLOCATED_VUS"]), ("3750", "400", "400"))
+                rate = 12500 if mode == "go-diagnostic" else 3750
+                self.assertEqual((env["RATE"], env["MAX_VUS"], env["PREALLOCATED_VUS"]), (str(rate), "400", "400"))
                 self.assertEqual(env["BENCHMARK_AWS_SUSTAINED"], "1")
                 directory = Path(args[-1])
                 for step in ("warmup", "run-01-summary"):
                     (directory / f"calibration-{step}.exit").write_text("0")
-                data = summary(3750, 1)
+                data = summary(rate, 1)
                 data["metrics"]["dropped_iterations"]["count"] = drops
                 (directory / "calibration-run-01-summary.json").write_text(json.dumps(data))
-                (directory / "calibration-run-01-summary.count").write_text("225000")
+                (directory / "calibration-run-01-summary.count").write_text(str(rate * 60))
             else:
                 self.assertEqual(args[1:], ["k6/remote_sustained.py", "--check"])
 
         with patch.dict(os.environ, {}, clear=True), patch.object(target, "verify_checkout"), \
                 patch("subprocess.run", command), patch.object(sustained, "pin_socket") as pin, \
                 patch.object(sustained, "run_campaign") as measure:
-            for mode, drops in (("calibration", 0), ("campaign", 1)):
+            for mode, drops in (("calibration", 0), ("campaign", 1), ("go-diagnostic", 1)):
                 out = self.root / mode
                 args = target.Profile(RUN, REVISION, mode), TARGET["private"], GENERATOR["private"], out
                 if drops:

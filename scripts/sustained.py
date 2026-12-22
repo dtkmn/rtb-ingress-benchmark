@@ -35,11 +35,11 @@ MANAGED = {"RATE", "DURATION", "TRAFFIC_RATES", "VUS", "REPEATS", "SUSTAINED_MIN
            "COMPOSE_PROJECT_NAME", "KAFKA_DLQ_TOPIC"}
 
 
-def inputs(extra_files=()):
+def inputs(extra_files=(), *, services=SERVICES):
     files = (*GATE_FILES, "scripts/collate-benchmark-results.py", "k6/load-test.js", "k6/calibrate.mjs",
              "scripts/sustained.py", "scripts/lib/sustained_plan.py", "scripts/lib/sustained_metrics.py")
     return {"protocol": fingerprint([ROOT / path for path in (*files, *extra_files)]),
-            "sources": {service: service_fingerprint(service) for service in SERVICES}}
+            "sources": {service: service_fingerprint(service) for service in services}}
 
 
 def environment():

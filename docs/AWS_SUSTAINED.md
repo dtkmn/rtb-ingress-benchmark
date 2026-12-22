@@ -14,9 +14,9 @@ python3 scripts/run-aws-sustained.py
 
 ## Before using paid resources
 
-Both execution options launch a fresh pair of On-Demand `m7i.2xlarge` instances in `us-east-1`, two public IPv4 addresses and 120 GiB of encrypted gp3 storage. Check the [AWS prerequisites](AWS_LEVEL4.md#before-you-start) and current prices before starting. Use a clean checkout of a public commit containing the sustained launcher. Each host fetches that commit directly.
+Each run option launches a fresh pair of On-Demand `m7i.2xlarge` instances in `us-east-1`, two public IPv4 addresses and 120 GiB of encrypted gp3 storage. Check the [AWS prerequisites](AWS_LEVEL4.md#before-you-start) and current prices before starting. Use a clean checkout of a public commit containing the sustained launcher. Each host fetches that commit directly.
 
-Keep the controlling machine awake, its connection stable and its credentials valid through setup, execution, evidence transfer and cleanup. The target execution limit is 10 minutes for calibration alone and **15 hours for a full campaign**. Allow extra time for setup and cleanup. The limits do not cap charges.
+Keep the controlling machine awake, its connection stable and its credentials valid through setup, execution, evidence transfer and cleanup. The target execution limit is 10 minutes for calibration alone, 90 minutes for the Go diagnostic and **15 hours for a full campaign**. Allow extra time for setup and cleanup. The limits do not cap charges.
 
 ## Check the generator first
 
@@ -27,6 +27,18 @@ python3 scripts/run-aws-sustained.py --run-calibration
 ```
 
 The warm-up runs for 10 seconds at 3,000 requests/s. The measured minute runs at 3,750 requests/s. Require matching independent counts, no errors or dropped starts and measured p99 at or below 5 ms. A pass covers the initial load check only. It gives no receiver capacity estimate.
+
+## Compare Kafka linger for Go only
+
+The separate `--run-go-diagnostic` option incurs charges. It uses the [Go producer diagnostics](BENCHMARK_CONTRACT.md#local-go-producer-diagnostics) with a dedicated k6 host. The ordinary campaign leaves these measurements disabled.
+
+```bash
+python3 scripts/run-aws-sustained.py --run-go-diagnostic
+```
+
+The generator checks the private route at 12,500 requests/s before building Go and again before each trial. It uses port 8074 for calibration and 8072 for Go. Four fresh Go and Kafka trials each run for three minutes at 10,000 requests/s. They request 0, 1, 1 and 0 ms linger in order. The 100-record cap, 128 KiB batch limit, 400 fixed VUs and 5 ms HTTP p99 limit per minute stay fixed.
+
+Open `comparison.json` for the two paired differences and each trial's batch sizes, producer wait, acknowledgement times and HTTP completion rate. A completed run can report `FAIL` if a minute exceeded 5 ms. Dropped starts, failed calibration or unreliable measurements cause `HOLD` and stop the sequence. Inspect the archived observations in that case. These results describe instrumented Go at one offered rate.
 
 ## Run the four-receiver campaign
 
@@ -50,4 +62,4 @@ The launcher attempts cleanup on exit. If cleanup is unconfirmed, restore access
 python3 scripts/run-aws-sustained.py --cleanup RUN_ID
 ```
 
-The guests schedule shutdown at startup after 70 minutes for calibration or 16 hours for a campaign. This fallback depends on successful startup and does not remove security groups. If the record is lost or cleanup fails, verify the matching `Purpose=RTBSustained` and `RunId=<run-id>` tags in `us-east-1`. Check that both instances terminated and their root volumes and temporary security groups are gone. Charges can continue while resources remain.
+The guests schedule shutdown at startup after 70 minutes for calibration, 150 minutes for the Go diagnostic or 16 hours for a campaign. This fallback depends on successful startup and does not remove security groups. If the record is lost or cleanup fails, verify the matching `Purpose=RTBSustained` and `RunId=<run-id>` tags in `us-east-1`. Check that both instances terminated and their root volumes and temporary security groups are gone. Charges can continue while resources remain.

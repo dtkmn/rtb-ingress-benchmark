@@ -1,4 +1,4 @@
-"""Compare Go Kafka confirmation with 0 and 1 ms requested linger on local loopback."""
+"""Compare Go Kafka confirmation with 0 and 1 ms requested linger. This CLI runs locally."""
 import argparse
 import json
 import math
@@ -16,6 +16,7 @@ from .lib.sustained_plan import Trial
 
 TRIAL = Trial("go-receiver", "diagnostic", 10000, 3, 1)
 ORDER = (0, 1, 1, 0)  # Repeat in reverse to expose order effects.
+LINGER_VALUES = tuple(dict.fromkeys(ORDER))
 FILES = ("scripts/go_kafka_diagnostic.py", "scripts/lib/go_kafka_metrics.py",
          "scripts/lib/go-kafka-diagnostic.yml")
 
@@ -76,16 +77,30 @@ def compare(rows):
             "one_ms_minus_baseline": deltas}
 
 
-def run(base, output):
-    inputs = sustained.inputs(FILES)
+def inputs(external):
+    files = FILES + external.files if external else FILES
+    return sustained.inputs(files, services=(TRIAL.service,))
+
+
+def header(external):
+    return {"scope": external.scope if external else "Local Go producer diagnostic",
+            **(external.identity if external else {}), "inputs": inputs(external),
+            "rate": TRIAL.rate, "minutes": TRIAL.minutes, "vus": 400,
+            "p99_limit_ms": sustained.P99_LIMIT_MS, "order_ms": list(ORDER)}
+
+
+def schedule():
+    for index, linger in enumerate(ORDER, 1):
+        yield f"{index:02d}-linger-{linger}ms", linger
+
+
+def run(base, output, *, external=None):
     rows = []
-    report = {"scope": "Local Go producer diagnostic", "inputs": inputs, "rate": TRIAL.rate,
-              "minutes": TRIAL.minutes, "vus": 400, "p99_limit_ms": sustained.P99_LIMIT_MS,
-              "order_ms": ORDER, "trials": rows, "comparison": {"status": "HOLD"}}
+    report = dict(header(external), trials=rows, comparison={"status": "HOLD"})
     path = output / "comparison.json"
     gate = None
-    for index, linger in enumerate(ORDER, 1):
-        directory = output / f"{index:02d}-linger-{linger}ms"
+    for name, linger in schedule():
+        directory = output / name
         directory.mkdir()
         env = environment(base, directory, linger, report=gate)
         row = {"directory": directory.name, "linger_ms": linger, "status": "RUNNING"}
@@ -93,14 +108,16 @@ def run(base, output):
         sustained.save(path, report)
         print(directory.name, flush=True)
         try:
-            if sustained.inputs(FILES) != inputs:
+            if inputs(external) != report["inputs"]:
                 raise ValueError("Inputs changed between trials")
             with (directory / "matrix.log").open("w") as log:
                 code = sustained.execute(env, log, TRIAL.minutes)
             row.update(evaluate(directory, linger, code))
-            if sustained.inputs(FILES) != inputs:
+            if external and code == 0:
+                external.verify_trial(directory, TRIAL, linger=linger)
+            if inputs(external) != report["inputs"]:
                 raise ValueError("Inputs changed during measurement")
-        except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
             row.update(status="HOLD", reasons=[*row.get("reasons", []), str(error) or "Interrupted"])
         gate = gate or directory / "conformance" / "summary.json"
         report["comparison"] = compare(rows)
@@ -108,7 +125,10 @@ def run(base, output):
         print(row["status"], *row["reasons"], flush=True)
         if row["status"] == "HOLD":
             break
-    return int(report["comparison"]["status"] != "PASS")
+    # A qualified p99 miss is a complete hosted measurement. Transfer and
+    # verify that comparison too. The local CLI still exits nonzero on FAIL.
+    status = report["comparison"]["status"]
+    return int(status == "HOLD" or (not external and status == "FAIL"))
 
 
 def main():
@@ -123,7 +143,7 @@ def main():
         raise ValueError("Use an OUT_DIR outside the checkout")
     print(f"Go confirm at {TRIAL.rate}/s, 400 VUs, p99 <= {sustained.P99_LIMIT_MS:g} ms per minute, "
           f"{TRIAL.minutes} min per trial, requested linger {ORDER} ms", flush=True)
-    for linger in (0, 1):
+    for linger in LINGER_VALUES:
         subprocess.run(sustained.MATRIX, cwd=sustained.ROOT, check=True, timeout=60,
                        env=environment(base, parent, linger, check=True))
     if args.check:

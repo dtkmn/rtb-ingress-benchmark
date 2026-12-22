@@ -1,4 +1,4 @@
-# Apply after the image conformance gate, only for local producer diagnostics.
+# Apply after the image conformance gate, only for Go producer diagnostics.
 services:
   go-receiver:
     environment:

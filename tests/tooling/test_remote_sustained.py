@@ -19,6 +19,7 @@ HOSTS = dict(BENCHMARK_AWS_SUSTAINED="1", BENCHMARK_WORKLOAD="sustained-trial",
 FIXED = dict(PREALLOCATED_VUS="400", MAX_VUS="400", TRAFFIC_RATES="", LMT_PERCENT="0", BLOCKED_IP_PERCENT="0")
 TRIAL = dict(RATE="4500", DURATION="3m", SUSTAINED_MINUTES="3")
 CALIBRATION = dict(RATE="3750", DURATION="1m", SUSTAINED_MINUTES="1")
+GO_MODE = dict(BENCHMARK_WORKLOAD="go-kafka-trial", BENCHMARK_AWS_GO_DIAGNOSTIC="1")
 
 
 class TransportTests(unittest.TestCase):
@@ -57,6 +58,21 @@ class TransportTests(unittest.TestCase):
                                ("8070", TRIAL | {"LMT_PERCENT": "1"}), ("8072", TRIAL | {"BLOCKED_IP_PERCENT": "1"})):
             with self.subTest(port=port, settings=settings), self.assertRaises(ValueError):
                 self.invoke(port, settings)
+        self.ssh.assert_not_called()
+        self.assertFalse(self.status.exists())
+
+    def test_go_diagnostic_rejects_other_modes_receivers_and_windows_before_ssh(self):
+        self.assertEqual(self.invoke("--check", **GO_MODE), 0)
+        for mismatch in (dict(BENCHMARK_AWS_GO_DIAGNOSTIC="1"), dict(BENCHMARK_WORKLOAD="go-kafka-trial"),
+                         dict(GO_MODE, BENCHMARK_AWS_GO_DIAGNOSTIC="0")):
+            with self.subTest(mismatch=mismatch), self.assertRaises(ValueError):
+                self.invoke("--check", **mismatch)
+        for port, settings in (("8073", dict(DURATION="10s", RATE="3000")),
+                               ("8070", dict(TRIAL, RATE="10000")), ("8072", TRIAL), ("8074", CALIBRATION),
+                               ("8072", dict(RATE="10000", DURATION="10m", SUSTAINED_MINUTES="10")),
+                               ("8074", dict(TRIAL, RATE="12500"))):
+            with self.subTest(port=port, settings=settings), self.assertRaises(ValueError):
+                self.invoke(port, settings, **GO_MODE)
         self.ssh.assert_not_called()
         self.assertFalse(self.status.exists())
 
@@ -177,6 +193,13 @@ require('node:module').syncBuiltinESMExports();
                                        capture_output=True, text=True, timeout=5)
             self.assertEqual(selection.returncode, 0, selection.stderr)
             self.assertTrue(selection.stdout.strip().endswith("/python3"))
+            for change in ({"BENCHMARK_AWS_GO_DIAGNOSTIC": "1"}, {"BENCHMARK_WORKLOAD": "go-kafka-trial"},
+                           GO_MODE | CALIBRATION, GO_MODE | {"BENCHMARK_AWS_SUSTAINED": "0"}):
+                with self.subTest(change=change):
+                    rejected = subprocess.run([*cmd, "--print-generator"], cwd=ROOT, env=env | change,
+                                              capture_output=True, text=True, timeout=5)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertFalse(rejected.stdout)
             for fault, message in (("", ""), ("warmup", "warm-up failed"), ("count", "POST count mismatch")):
                 with self.subTest(fault=fault):
                     output = Path(tmp) / f"result-{fault}"

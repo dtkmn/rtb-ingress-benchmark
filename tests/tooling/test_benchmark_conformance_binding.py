@@ -16,6 +16,8 @@ AWS_TRIAL = dict(BENCHMARK_WORKLOAD='sustained-trial', BENCHMARK_AWS_SUSTAINED='
                  BENCHMARK_K6_HOST='10.0.0.2', BENCHMARK_TARGET_IP='10.0.0.3',
                  WARMUP_DURATION='10s', RATE='5062', DURATION='10m', LMT_PERCENT='0', BLOCKED_IP_PERCENT='0',
                  COMPOSE_FILE='docker-compose.yml', COMPOSE_PROJECT_NAME='rtb-sustained-' + 'b' * 24)
+AWS_GO = dict(AWS_TRIAL, BENCHMARK_WORKLOAD='go-kafka-trial', BENCHMARK_AWS_GO_DIAGNOSTIC='1',
+              RATE='10000', DURATION='3m')
 
 
 class ImageBindingTests(unittest.TestCase):
@@ -415,28 +417,26 @@ require('node:module').syncBuiltinESMExports();
                 self.assertEqual(sum(e['kind'] == 'k6' for e in calls), runs)
                 self.assertFalse(any(e['kind'] in ('collate', 'ssh') for e in calls))
 
-    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for offline calibration')
-    def test_aws_sustained_gates_on_loopback_and_uses_the_private_route_for_all_windows(self):
-        from scripts.aws_sustained import Profile, Trial
-
-        result, calls, output, _ = self.run_matrix(strict=True, cached=False, workload=AWS_TRIAL)
+    def assert_aws_trial(self, workload, *, calibration_rate, compose_suffix=''):
+        result, calls, output, _ = self.run_matrix(strict=True, cached=False, workload=workload)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual([e['kind'] for e in calls if e['kind'] in
                           ('gate', 'ssh', 'k6', 'sustained_calibration', 'runtime_guard', 'check_warmup', 'collate')],
                          ['gate', 'ssh', 'ssh', 'sustained_calibration', 'runtime_guard',
                           'ssh', 'ssh', 'check_warmup', 'ssh', 'collate'])
         self.assertEqual(next(e['compose_file'] for e in calls if e['kind'] == 'gate'), 'docker-compose.yml')
-        self.assertIn(dict(kind='sustained_calibration', rate='6328'), calls)
+        self.assertIn(dict(kind='sustained_calibration', rate=calibration_rate), calls)
         override = output / 'private.yml'
         self.assertEqual(override.read_text().splitlines(), ['services:', '  go-receiver:',
                                                             '    ports: ["10.0.0.3:8072:8080"]'])
         up = [e for e in calls if e.get('args', [])[:2] == ['compose', 'up']]
         self.assertEqual([e['args'][-1] for e in up], ['kafka', 'go-receiver'])
-        self.assertEqual({e['compose_file'] for e in up}, {f'docker-compose.yml:{override}:docker-compose.benchmark.yml'})
+        compose = f'docker-compose.yml:{override}:docker-compose.benchmark.yml{compose_suffix}'
+        self.assertEqual({e['compose_file'] for e in up}, {compose})
         self.assertTrue(any(e['kind'] == 'curl' and 'http://localhost:8072/benchmark/state' in e['args'] for e in calls))
-        windows = [(8074, '10s', 3000), (8074, '1m', 6328), (8072, '10s', 3000),
-                   (8072, '10s', 3000), (8072, '10m', 5062)]
-        for call, (port, duration, rate) in zip([e for e in calls if e['kind'] == 'ssh'], windows):
+        windows = [(8074, '10s', 3000), (8074, '1m', calibration_rate), (8072, '10s', 3000),
+                   (8072, '10s', 3000), (8072, workload['DURATION'], workload['RATE'])]
+        for call, (port, duration, rate) in zip([e for e in calls if e['kind'] == 'ssh'], windows, strict=True):
             self.assertIn('ubuntu@10.0.0.2', call['args'])
             self.assertIn(f'BASE_URL=http://10.0.0.3:{port} DURATION={duration} RATE={rate} ', call['script'])
             self.assertIn('PREALLOCATED_VUS=400 MAX_VUS=400', call['script'])
@@ -444,7 +444,37 @@ require('node:module').syncBuiltinESMExports();
                 self.assertIn(f'SUSTAINED_MINUTES={duration[:-1]} ', call['script'])
             else:
                 self.assertNotIn('SUSTAINED_MINUTES=', call['script'])
+        return output
 
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for offline calibration')
+    def test_aws_go_only_enables_the_observer_after_conformance_and_calibration(self):
+        for linger in ('0', '1'):
+            with self.subTest(linger=linger):
+                output = self.assert_aws_trial(
+                    dict(AWS_GO, BENCHMARK_KAFKA_LINGER_MS=linger), calibration_rate='12500',
+                    compose_suffix=':scripts/lib/go-kafka-diagnostic.yml')
+                meta = (output / 'run-meta.txt').read_text().splitlines()
+                for line in ('profile=aws-go-diagnostic', 'generator=external', 'workload=go-kafka',
+                             f'kafka_linger_ms={linger}', 'kafka_batch_bytes=131072', 'p99_ms=5'):
+                    self.assertIn(line, meta)
+
+    def test_aws_go_requires_matching_mode_and_private_transport(self):
+        for workload in ({k: v for k, v in AWS_GO.items() if k != 'BENCHMARK_AWS_GO_DIAGNOSTIC'},
+                         {k: v for k, v in AWS_GO.items() if k != 'BENCHMARK_AWS_SUSTAINED'},
+                         dict(AWS_GO, BENCHMARK_AWS_GO_DIAGNOSTIC='0'),
+                         dict(AWS_TRIAL, BENCHMARK_AWS_GO_DIAGNOSTIC='1'),
+                         dict(AWS_GO, BENCHMARK_K6_HOST=''), dict(AWS_GO, RATE='8000'),
+                         dict(AWS_GO, BENCHMARK_SERVICES='rust-receiver'), dict(AWS_GO, MAX_VUS='399')):
+            with self.subTest(workload=workload):
+                result, calls, _, _ = self.run_matrix(strict=True, workload=workload)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertFalse(calls)
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for offline calibration')
+    def test_aws_sustained_gates_on_loopback_and_uses_the_private_route_for_all_windows(self):
+        from scripts.aws_sustained import Profile, Trial
+
+        output = self.assert_aws_trial(AWS_TRIAL, calibration_rate='6328')
         profile = Profile('c' * 24, 'a' * 40, 'campaign')
         trial = Trial('go-receiver', 'confirm', 5062, 10, 1)
         profile.verify_trial(output, trial)
