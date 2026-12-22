@@ -396,19 +396,21 @@ The runner handles Kafka topic setup, receiver checks and result collation autom
 
 ### Sustained load at 5 ms p99
 
-Use the [local sustained benchmark](docs/BENCHMARK_CONTRACT.md#sustained-load) to find the range where Quarkus JVM, Quarkus Native, Go and Rust first miss a 5 ms p99 target while waiting for Kafka confirmation. Follow the [performance setup](QUICKSTART.md#performance-testing), leave ports 8070–8073 and 9092 free and use a quiet machine. Check the configuration without starting containers or traffic first.
+The [local sustained benchmark](docs/BENCHMARK_CONTRACT.md#sustained-load) runs each receiver once at **8,000 requests/s for three minutes** with 400 fixed k6 virtual users. HTTP p99 must stay at or below 5 ms in each minute while waiting for Kafka confirmation. The run covers Quarkus JVM, Quarkus Native, Go, Rust, Python FastAPI, Spring WebFlux and Node.js Fastify in that order.
+
+Follow the [performance setup](QUICKSTART.md#performance-testing), leave ports 8070–8073, 8075–8077 and 9092 free and use a quiet machine. Check the configuration without starting containers or traffic first.
 
 ```bash
 BENCHMARK_WORKLOAD=sustained BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
 ```
 
-The full campaign can take several hours. It builds local images and creates and removes a separate Compose project and Kafka volume per trial. Leave `COMPOSE_PROJECT_NAME`, `BENCHMARK_SERVICES` and rate or duration overrides unset. To start the campaign, run
+The seven measurements take 21 minutes. Calibration and warm-ups bring scheduled traffic to 31 minutes 30 seconds. Allow extra time for builds, conformance, startup, drain and cleanup. The campaign creates and removes a separate Compose project and Kafka volume per trial. Leave `COMPOSE_PROJECT_NAME`, `BENCHMARK_SERVICES` and rate or duration overrides unset. To start the campaign, run
 
 ```bash
 BENCHMARK_WORKLOAD=sustained scripts/run-benchmark-matrix.sh
 ```
 
-Open `campaign.json` in the printed output directory for each receiver's confirmed passing and failing rates. Inspect `trial.json` for each minute's p99, the reason for a miss and the sampled memory and CPU figures. A `RECEIVER_HOLD` skips that receiver's remaining trials. A `HOLD` stops the whole campaign. For a `PARTIAL` result, check each receiver's status before using its bounds. Keep the raw output private. This profile runs entirely on the local host.
+Open `campaign.json` in the printed directory for each receiver's outcome at 8,000 requests/s. A `COMPLETE` run can include both `PASS` and `FAIL`. A `RECEIVER_HOLD` leaves that receiver unscored and lets the others continue. A shared `HOLD` stops the campaign. Inspect each `trial.json` for minute p99, reasons for misses and separate receiver and Kafka CPU and memory figures. Keep the raw output private. One pass cannot establish maximum capacity or a repeatable ranking.
 
 ### Experimental sustained load on AWS
 

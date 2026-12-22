@@ -15,7 +15,7 @@ import tempfile
 
 from .lib.run_conformance_gate import GATE_FILES, fingerprint, service_fingerprint
 from .lib.sustained_metrics import P99_LIMIT_MS, assess
-from .lib.sustained_plan import SCOUT_RATES, SERVICES, Trial, campaign, campaign_status
+from .lib.sustained_plan import MINUTES, RATE, SERVICES, Trial, campaign, campaign_status
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -195,13 +195,13 @@ def execute(env, log, minutes):
 
 
 def run_campaign(base, output, *, external=None):
-    gates = {}
     sequence = []
+
     def snapshot():
         return inputs(external.files) if external else inputs()
 
     protocol = {"scope": external.scope if external else "Local receiver plus Kafka. Receiver-only attribution withheld",
-                "p99_ms": P99_LIMIT_MS, "scout_rates": SCOUT_RATES, "services": SERVICES,
+                "p99_ms": P99_LIMIT_MS, "vus": 400, "rate": RATE, "minutes": MINUTES, "services": SERVICES,
                 "inputs": snapshot(), "observations": sequence}
     if external:
         protocol.update(external.identity)
@@ -211,7 +211,7 @@ def run_campaign(base, output, *, external=None):
         name = f"{len(sequence)+1:03d}-{trial.stage}-{trial.service}-{trial.rate}"
         directory = output / name
         directory.mkdir()
-        env = trial_env(base, trial, directory, report=gates.get(trial.service))
+        env = trial_env(base, trial, directory)
         item = dict(asdict(trial), directory=name, project=env["COMPOSE_PROJECT_NAME"], status="RUNNING")
         sequence.append(item)
         save(path, protocol)
@@ -229,9 +229,6 @@ def run_campaign(base, output, *, external=None):
                 result["reasons"].append("Benchmark inputs changed during measurement")
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
             result = dict(status="HOLD", reasons=[str(error) or "Interrupted"], minutes=[])
-        # Reuse only that receiver's evidence. The gate rechecks the source, the
-        # runtime envelope and actual image ID on each subsequent invocation.
-        gates.setdefault(trial.service, directory / "conformance" / "summary.json")
         save(directory / "trial.json", result)
         item.update(status=result["status"], reasons=result["reasons"])
         save(path, protocol)
@@ -243,7 +240,7 @@ def run_campaign(base, output, *, external=None):
     status = protocol["status"] = campaign_status(outcomes)
     save(path, protocol)
     for service, row in outcomes.items():
-        print(service, row["status"], "passing", row["lower_rps"], "failing", row["upper_rps"])
+        print(service, row["status"])
     print("Campaign", status, flush=True)
     # A partial schedule must reach the controller for independent replay.
     return int(status == "HOLD" or (not external and status == "PARTIAL"))
@@ -270,13 +267,13 @@ def main():
         calibration(Path(args.calibration[0]), int(args.calibration[1]))
         return 0
     base = environment()
-    print(f"Sustained Kafka confirm · p99 <= {P99_LIMIT_MS:g} ms per minute · rates {SCOUT_RATES}", flush=True)
-    print("3 min exploration, 3 x 10 min per boundary, 30 min endurance", flush=True)
+    print(f"Sustained Kafka confirm · {len(SERVICES)} receivers · {RATE:,}/s for {MINUTES} min each · "
+          f"400 fixed VUs · p99 <= {P99_LIMIT_MS:g} ms per minute", flush=True)
     parent = Path(base.get("OUT_DIR") or Path.home() / ".local/state/rtb-ingress-benchmark").resolve()
     if parent.is_relative_to(ROOT):
         raise ValueError("Select an OUT_DIR outside the checkout for private campaign evidence")
     for service in SERVICES:
-        trial = Trial(service, "scout", SCOUT_RATES[0], 3, 1)
+        trial = Trial(service)
         subprocess.run(MATRIX, env=trial_env(base, trial, parent, check=True),
                        cwd=ROOT, check=True, timeout=60)
     if args.check:

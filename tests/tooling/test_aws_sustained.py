@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from scripts import aws_sustained as target, sustained
 from scripts.lib.sustained_metrics import assess
-from scripts.lib.sustained_plan import campaign, SERVICES, SCOUT_RATES, Trial
+from scripts.lib.sustained_plan import campaign, SERVICES, Trial
 
 try:
     from .test_sustained_metrics import summary
@@ -82,7 +82,7 @@ class AwsSustainedTests(unittest.TestCase):
                 cleanup.reset_mock()
 
     def test_only_the_requested_mode_and_ports_are_launched(self):
-        for mode, ports, budget in (("calibration", ["8074"], 70), ("campaign", ["8070-8074"], 960),
+        for mode, ports, budget in (("calibration", ["8074"], 70), ("campaign", ["8070-8077"], 180),
                                     ("go-diagnostic", ["8072", "8074"], 150)):
             with self.subTest(mode=mode):
                 state = dict(run=RUN, revision=REVISION, mode=mode, operator="192.0.2.8")
@@ -140,23 +140,25 @@ class AwsSustainedTests(unittest.TestCase):
             measure.assert_not_called()
 
     def add_campaign(self, reports, profile, variant):
-        # Miss the first rate and confirm each upper bound unless a receiver is held.
         observations = []
 
         def classify(trial):
             service = trial.service
             name = f"{len(observations)+1:03d}-{trial.stage}-{service}-{trial.rate}"
             dropped = service == "go-receiver" and variant.startswith("isolated")
-            status = "RECEIVER_HOLD" if dropped else "FAIL"
+            status = "RECEIVER_HOLD" if dropped else "FAIL" if service == SERVICES[0] else "PASS"
             directory = self.root / variant / name
             directory.mkdir()
             measured = summary(trial.rate, trial.minutes)
-            measured["metrics"]["http_req_duration{minute:1_3000}"]["p(99)"] = 6
+            if status == "FAIL":
+                measured["metrics"]["http_req_duration{minute:1_8000}"]["p(99)"] = 6
             meta = (f"workload=sustained\nprofile=aws-sustained\ngenerator=external\ngit_dirty=false\n"
-                    f"git_sha={REVISION}\nservices={service}\nrepeats=1\nrate=3000\nduration={trial.minutes}m\n"
+                    f"git_sha={REVISION}\nservices={service}\nrepeats=1\nrate=8000\nduration={trial.minutes}m\n"
                     "benchmark_preset=strict-1\ndelivery_mode=confirm\npreallocated_vus=400\nmax_vus=400\np99_ms=5\n")
             row = dict(service=service, run=1, http_reqs_count=trial.rate * trial.minutes * 60)
-            files = {key: value for key, value in reports.items() if key.startswith("calibration/")}
+            files = {"calibration/calibration-run-01-summary.json": summary(10000, 1),
+                     "calibration/calibration-run-01-summary.count": 600000,
+                     "calibration/calibration-warmup.exit": 0, "calibration/calibration-run-01-summary.exit": 0}
             files.update({"run-meta.txt": meta, f"{service}-run-01-summary.json": measured,
                           f"{service}-warmup.exit": 0, f"{service}-run-01-summary.exit": 0})
             if dropped:
@@ -187,20 +189,22 @@ class AwsSustainedTests(unittest.TestCase):
                 if variant == "missing-trial":
                     del files["trial.json"]
                 elif variant == "changed-minute":
-                    measured["metrics"]["http_req_duration{minute:1_3000}"]["p(99)"] = 4
+                    measured["metrics"]["http_req_duration{minute:1_8000}"]["p(99)"] = 4
             reports.update({f"{name}/{key}": value for key, value in files.items()})
             return status
 
         outcomes = campaign(classify)
         if variant in ("truncated", "isolated-truncated"):
             observations.pop()
+        elif variant == "old-schedule":
+            observations[0]["stage"] = "scout"
         status = "PARTIAL" if variant.startswith("isolated") else "COMPLETE"
         reports["result.json"]["status"] = "COMPLETE" if variant == "isolated-overclaim" else status
         reports["campaign.json"] = dict(profile.identity, observations=observations, results=outcomes, status=status,
-                                        services=SERVICES, scout_rates=SCOUT_RATES)
+                                        services=SERVICES, rate=8000, minutes=3)
 
     def test_evidence_bound_to_run_calibration_and_complete_schedule(self):
-        campaigns = ("campaign", "truncated", "missing-trial", "changed-minute", "isolated", "isolated-wrong-exit",
+        campaigns = ("campaign", "truncated", "old-schedule", "missing-trial", "changed-minute", "isolated", "isolated-wrong-exit",
                      "isolated-no-marker", "isolated-truncated", "isolated-overclaim")
         for variant in (*campaigns, "calibration", "wrong-id", "count", "failed"):
             with self.subTest(variant=variant):
@@ -232,7 +236,7 @@ class AwsSustainedTests(unittest.TestCase):
                     self.assertEqual(json.loads((out / "result.json").read_text())["status"], "PARTIAL")
                     rows = json.loads((out / "campaign.json").read_text())["results"]
                     self.assertEqual(rows["go-receiver"]["status"], "RECEIVER_HOLD")
-                    self.assertEqual(rows["rust-receiver"]["upper_rps"], 3000)
+                    self.assertEqual(rows["rust-receiver"]["status"], "PASS")
                 else:
                     with self.assertRaises((OSError, ValueError, RuntimeError)):
                         launcher.read_evidence(out, profile, 99 if variant == "failed" else 0)
@@ -242,21 +246,25 @@ class AwsSustainedTests(unittest.TestCase):
 
     def test_bindings_and_trial_identity_must_match(self):
         path = self.root / "inspect.json"
-        bindings = [{"HostIp": ip, "HostPort": "8072"} for ip in ("127.0.0.1", TARGET["private"])]
-        path.write_text(json.dumps([{"NetworkSettings": {"Ports": {"8080/tcp": bindings}}}]))
         with patch.dict(os.environ, BENCHMARK_TARGET_IP=TARGET["private"]):
-            target.check_bindings(path, "8072")
-            with self.assertRaises(ValueError):
+            for port in ("8072", "8075", "8076", "8077"):
+                bindings = [{"HostIp": ip, "HostPort": port} for ip in ("127.0.0.1", TARGET["private"])]
+                path.write_text(json.dumps([{"NetworkSettings": {"Ports": {"8080/tcp": bindings}}}]))
+                target.check_bindings(path, port)
+            for port in ("8074", "8078"):
+                with self.assertRaisesRegex(ValueError, "Unexpected receiver port"):
+                    target.check_bindings(path, port)
+            with self.assertRaisesRegex(ValueError, "receiver bindings"):
                 target.check_bindings(path, "8073")
         profile = target.Profile(RUN, REVISION, "campaign")
-        trial = Trial("go-receiver", "scout", 3000, 3, 1)
+        trial = Trial("go-receiver")
         (self.root / "calibration").mkdir()
         for prefix in ("calibration/calibration", trial.service):
             for stage in ("warmup", "run-01-summary"):
                 (self.root / f"{prefix}-{stage}.exit").write_text("0")
         meta = self.root / "run-meta.txt"
         meta.write_text("workload=sustained\nprofile=aws-sustained\ngenerator=external\ngit_dirty=false\n"
-                        f"git_sha={REVISION}\nservices=go-receiver\nrepeats=1\nrate=3000\nduration=3m\n"
+                        f"git_sha={REVISION}\nservices=go-receiver\nrepeats=1\nrate=8000\nduration=3m\n"
                         "benchmark_preset=strict-1\ndelivery_mode=confirm\npreallocated_vus=400\nmax_vus=400\np99_ms=5\n")
         profile.verify_trial(self.root, trial)
         meta.write_text(meta.read_text().replace("external", "local"))

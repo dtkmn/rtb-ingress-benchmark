@@ -12,12 +12,12 @@ import unittest
 MATRIX = Path(__file__).resolve().parents[2] / 'scripts/run-benchmark-matrix.sh'
 APPROVED = 'sha256:' + 'a' * 64
 REPLACEMENT = 'sha256:' + 'b' * 64
-AWS_TRIAL = dict(BENCHMARK_WORKLOAD='sustained-trial', BENCHMARK_AWS_SUSTAINED='1',
+SUSTAINED_TRIAL = dict(BENCHMARK_WORKLOAD='sustained-trial', WARMUP_DURATION='10s', RATE='8000',
+                       DURATION='3m', COMPOSE_PROJECT_NAME='rtb-sustained-' + 'b' * 24)
+AWS_TRIAL = dict(SUSTAINED_TRIAL, BENCHMARK_AWS_SUSTAINED='1',
                  BENCHMARK_K6_HOST='10.0.0.2', BENCHMARK_TARGET_IP='10.0.0.3',
-                 WARMUP_DURATION='10s', RATE='5062', DURATION='10m', LMT_PERCENT='0', BLOCKED_IP_PERCENT='0',
-                 COMPOSE_FILE='docker-compose.yml', COMPOSE_PROJECT_NAME='rtb-sustained-' + 'b' * 24)
-AWS_GO = dict(AWS_TRIAL, BENCHMARK_WORKLOAD='go-kafka-trial', BENCHMARK_AWS_GO_DIAGNOSTIC='1',
-              RATE='10000', DURATION='3m')
+                 LMT_PERCENT='0', BLOCKED_IP_PERCENT='0', COMPOSE_FILE='docker-compose.yml')
+AWS_GO = dict(AWS_TRIAL, BENCHMARK_WORKLOAD='go-kafka-trial', BENCHMARK_AWS_GO_DIAGNOSTIC='1', RATE='10000')
 
 
 class ImageBindingTests(unittest.TestCase):
@@ -389,7 +389,7 @@ require('node:module').syncBuiltinESMExports();
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any(e['kind'] == 'k6' for e in calls))
         for override in (dict(MAX_VUS='401'), dict(BENCHMARK_KAFKA_LINGER_MS='2'),
-                         dict(BENCHMARK_WORKLOAD='sustained-trial'), dict(BENCHMARK_AWS_SUSTAINED='1'),
+                         dict(BENCHMARK_WORKLOAD='sustained-trial', RATE='8000'), dict(BENCHMARK_AWS_SUSTAINED='1'),
                          dict(BENCHMARK_TARGET_IP='10.0.0.3', BENCHMARK_K6_HOST='10.0.0.2')):
             with self.subTest(override=override):
                 result, calls, _, _ = self.run_matrix(strict=True, workload=workload | override)
@@ -397,32 +397,29 @@ require('node:module').syncBuiltinESMExports();
                 self.assertFalse(any(e['kind'] in ('k6', 'ssh', 'gate') for e in calls))
 
     def test_sustained_trial_qualifies_load_and_warmup_before_measurement(self):
-        workload = dict(BENCHMARK_WORKLOAD='sustained-trial', WARMUP_DURATION='10s', RATE='5062',
-                        DURATION='10m', COMPOSE_PROJECT_NAME='rtb-sustained-' + 'b' * 24)
-        result, calls, output, _ = self.run_matrix(strict=True, workload=workload)
+        result, calls, output, _ = self.run_matrix(services=('python-receiver',), strict=True, workload=SUSTAINED_TRIAL)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(dict(kind='sustained_calibration', rate='6328'), calls)
+        self.assertIn(dict(kind='sustained_calibration', rate='10000'), calls)
         self.assertIn('workload=sustained', (output / 'run-meta.txt').read_text())
         self.assertEqual([e['kind'] for e in calls if e['kind'] in
                           ('sustained_calibration', 'gate', 'check_warmup', 'k6', 'drain_guard', 'collate')],
                          ['sustained_calibration', 'gate', 'k6', 'k6', 'check_warmup', 'k6', 'drain_guard', 'collate'])
-        self.assertEqual([e['sustained'] for e in calls if e['kind'] == 'k6'], [None, None, '10'])
+        self.assertEqual([e['sustained'] for e in calls if e['kind'] == 'k6'], [None, None, '3'])
         warm = ['', '3000', '10s', '400', '400']
         self.assertEqual([e['traffic'] for e in calls if e['kind'] == 'k6'],
-                         [warm, warm, ['', '5062', '10m', '400', '400']])
+                         [warm, warm, ['', '8000', '3m', '400', '400']])
         self.assertEqual([e['count'] for e in calls if e['kind'] == 'offsets'], ['0', '123'])
         for key, value, runs in [('BINDING_CALIBRATION_EXIT', '1', 0), ('BINDING_WARMUP_EXIT', '1', 2),
                                  ('BINDING_RUNNING', 'true false 1', 3), ('BINDING_FAIL_DRAIN', '1', 3),
+                                 ('RATE', '10000', 0), ('DURATION', '10m', 0),
                                  ('BENCHMARK_K6_HOST', '10.0.0.2', 0), ('BENCHMARK_KAFKA_LINGER_MS', '10', 0)]:
             with self.subTest(key=key):
-                result, calls, _, _ = self.run_matrix(strict=True, workload=workload | {key: value})
+                result, calls, _, _ = self.run_matrix(strict=True, workload=SUSTAINED_TRIAL | {key: value})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(sum(e['kind'] == 'k6' for e in calls), runs)
                 self.assertFalse(any(e['kind'] in ('collate', 'ssh') for e in calls))
 
     def test_sustained_marks_only_measured_thresholds_after_successful_collation(self):
-        workload = dict(BENCHMARK_WORKLOAD='sustained-trial', WARMUP_DURATION='10s', RATE='10000',
-                        DURATION='3m', COMPOSE_PROJECT_NAME='rtb-sustained-' + 'b' * 24)
         drops = ('level=warning msg="Insufficient VUs, reached 400 active VUs and cannot initialize more"\n'
                  'level=error msg="thresholds on metrics \'dropped_iterations\' have been crossed"\n')
         for code, log, collate, eligible in (
@@ -432,7 +429,8 @@ require('node:module').syncBuiltinESMExports();
                 ('99', drops + 'level=error msg="connection closed"', '0', False)):
             with self.subTest(code=code, log=log, collate=collate):
                 result, calls, output, _ = self.run_matrix(strict=True, workload=dict(
-                    workload, BINDING_MEASURED_EXIT=code, BINDING_MEASURED_LOG=log, BINDING_COLLATE_EXIT=collate))
+                    SUSTAINED_TRIAL, BINDING_MEASURED_EXIT=code, BINDING_MEASURED_LOG=log,
+                    BINDING_COLLATE_EXIT=collate))
                 self.assertEqual(result.returncode, 99, result.stdout + result.stderr)
                 self.assertIn(dict(kind='collate'), calls)
                 marker = output / 'go-receiver-run-01-matrix.exit'
@@ -504,9 +502,9 @@ require('node:module').syncBuiltinESMExports();
     def test_aws_sustained_gates_on_loopback_and_uses_the_private_route_for_all_windows(self):
         from scripts.aws_sustained import Profile, Trial
 
-        output = self.assert_aws_trial(AWS_TRIAL, calibration_rate='6328')
+        output = self.assert_aws_trial(AWS_TRIAL, calibration_rate='10000')
         profile = Profile('c' * 24, 'a' * 40, 'campaign')
-        trial = Trial('go-receiver', 'confirm', 5062, 10, 1)
+        trial = Trial('go-receiver')
         profile.verify_trial(output, trial)
         meta = output / 'run-meta.txt'
         meta.write_text(meta.read_text().replace('generator=external', 'generator=local'))

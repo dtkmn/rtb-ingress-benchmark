@@ -19,13 +19,13 @@ sys.path.insert(0, str(ROOT))
 from scripts import go_kafka_diagnostic as diagnostic, sustained
 from scripts.aws_sustained import Profile, check_calibration_transport
 from scripts.lib import aws_hosts
-from scripts.lib.sustained_plan import SERVICES, SCOUT_RATES, campaign, campaign_status
+from scripts.lib.sustained_plan import MINUTES, RATE, SERVICES, campaign, campaign_status
 
 HOSTS = aws_hosts.Hosts("RTBSustained", "sustained-")
 OUTPUT = Path.home() / ".local/state/rtb-ingress-benchmark/aws-sustained"
 # Leave time for sequential guest setup, evidence transfer and cleanup.
-LIMIT_MINUTES = {"calibration": 10, "campaign": 900, "go-diagnostic": 90}
-TARGET_PORTS = {"calibration": ("8074",), "campaign": ("8070-8074",), "go-diagnostic": ("8072", "8074")}
+LIMIT_MINUTES = {"calibration": 10, "campaign": 120, "go-diagnostic": 90}
+TARGET_PORTS = {"calibration": ("8074",), "campaign": ("8070-8077",), "go-diagnostic": ("8072", "8074")}
 
 
 def target_script(profile, target, generator):
@@ -43,9 +43,8 @@ timeout -k 180s {LIMIT_MINUTES[profile.mode]}m python3 -m scripts.aws_sustained 
 
 
 def verify_campaign(data, profile, root):
-    if data["services"] != list(SERVICES) or data["scout_rates"] != list(SCOUT_RATES):
+    if data["services"] != list(SERVICES) or data.get("rate") != RATE or data.get("minutes") != MINUTES:
         raise ValueError("Unexpected receiver set or schedule")
-    # A truncated report cannot establish bounds, even if its last trial passed.
     rows = enumerate(data["observations"], 1)
 
     def replay(trial):
@@ -168,6 +167,8 @@ def read_evidence(out, profile, status):
             if verify_campaign(data, profile, root) != result["status"]:
                 raise ValueError("Campaign status differs from the verified outcomes")
             report.rename(out / report.name)
+            for service, row in data["results"].items():
+                print(service, row["status"])
         (root / "result.json").rename(out / "result.json")
         if result["status"] == "PARTIAL":
             raise RuntimeError("Campaign PARTIAL. Review per-receiver results in campaign.json.")
@@ -205,7 +206,7 @@ def benchmark(state, out, tmp):
     if profile.mode == "calibration":
         print("Initial calibration passed. No receivers were run.")
     elif profile.mode == "campaign":
-        print("Experimental campaign complete. Review campaign.json and the per-trial evidence.")
+        print("Campaign complete. Check individual PASS and FAIL outcomes in campaign.json.")
 
 
 def main():
@@ -214,7 +215,7 @@ def main():
     mode.add_argument("--run-calibration", dest="mode", action="store_const", const="calibration",
                       help="launch paid hosts for the initial counting responder check only")
     mode.add_argument("--run-campaign", dest="mode", action="store_const", const="campaign",
-                      help="launch paid hosts for the full four-receiver sustained campaign")
+                      help="launch paid hosts for the seven-receiver sustained campaign")
     mode.add_argument("--run-go-diagnostic", dest="mode", action="store_const", const="go-diagnostic",
                       help="launch paid hosts for the Go-only Kafka linger comparison")
     mode.add_argument("--cleanup", metavar="RUN_ID", help="retry cleanup for this sustained run only")
@@ -225,7 +226,9 @@ def main():
               "--run-calibration   Counting responder only, 10s at 3,000/s then 60s at 3,750/s.\n"
               "--run-go-diagnostic Go only, 12,500/s calibration, 4 x 3 min at 10,000/s. "
               "Linger 0/1/1/0 ms. Up to 90 min plus setup.\n"
-              "--run-campaign      Quarkus JVM, Quarkus Native, Go and Rust. Up to 15 hours plus setup.\n"
+              "--run-campaign      Quarkus JVM, Quarkus Native, Go, Rust, Python, Spring WebFlux and Node.js.\n"
+              f"                    {RATE:,}/s for {MINUTES} min each. 10,000/s calibration before each receiver. "
+              f"Up to {LIMIT_MINUTES['campaign']} min plus setup.\n"
               "Separate cleanup and private evidence. Read docs/AWS_SUSTAINED.md before launching.")
         return
     os.umask(0o077)

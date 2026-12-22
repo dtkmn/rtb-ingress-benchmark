@@ -1,6 +1,6 @@
 # Experimental sustained load on AWS
 
-Use this profile to find the sustained request rate at which Quarkus JVM, Quarkus Native, Go and Rust first miss a 5 ms HTTP p99 while waiting for Kafka confirmation. One host runs k6 with 400 fixed virtual users. The second runs the counting responder during calibration and then Kafka with one receiver at a time during a campaign. The hosts communicate over private IPv4 in one Availability Zone.
+Run each receiver once at **8,000 requests/s for three minutes**. HTTP p99 must stay at or below 5 ms in every minute while waiting for Kafka confirmation. The campaign covers Quarkus JVM, Quarkus Native, Go, Rust, Python FastAPI, Spring WebFlux and Node.js Fastify. One host runs k6 with 400 fixed virtual users. The second runs the counting responder during calibration and then Kafka with one receiver at a time during a campaign. The hosts communicate over private IPv4 in one Availability Zone.
 
 The [traffic surge benchmark](AWS_LEVEL4.md) has its own launcher and results. The [local sustained benchmark](../README.md#sustained-load-at-5-ms-p99) keeps k6 on the same machine as the receiver. Keep the three sets of measurements separate.
 
@@ -16,7 +16,7 @@ python3 scripts/run-aws-sustained.py
 
 Each run option launches a fresh pair of On-Demand `m7i.2xlarge` instances in `us-east-1`, two public IPv4 addresses and 120 GiB of encrypted gp3 storage. Check the [AWS prerequisites](AWS_LEVEL4.md#before-you-start) and current prices before starting. Use a clean checkout of a public commit containing the sustained launcher. Each host fetches that commit directly.
 
-Keep the controlling machine awake, its connection stable and its credentials valid through setup, execution, evidence transfer and cleanup. The target execution limit is 10 minutes for calibration alone, 90 minutes for the Go diagnostic and **15 hours for a full campaign**. Allow extra time for setup and cleanup. The limits do not cap charges.
+Keep the controlling machine awake, its connection stable and its credentials valid through setup, execution, evidence transfer and cleanup. The target execution limit is 10 minutes for calibration alone, 90 minutes for the Go diagnostic and **120 minutes for a campaign**. If the time limit expires, the launcher reports `HOLD` and attempts cleanup. Allow extra time for setup and cleanup. The limits do not cap charges.
 
 ## Check the generator first
 
@@ -40,7 +40,7 @@ The generator checks the private route at 12,500 requests/s before building Go a
 
 Open `comparison.json` for the two paired differences and each trial's batch sizes, producer wait, acknowledgement times and HTTP completion rate. A completed run can report `FAIL` if a minute exceeded 5 ms. Dropped starts, failed calibration or unreliable measurements cause `HOLD` and stop the sequence. Inspect the archived observations in that case. These results describe instrumented Go at one offered rate.
 
-## Run the four-receiver campaign
+## Run the seven-receiver campaign
 
 This separate command incurs charges for a new pair of hosts. It repeats the initial check before building receivers.
 
@@ -48,13 +48,13 @@ This separate command incurs charges for a new pair of hosts. It repeats the ini
 python3 scripts/run-aws-sustained.py --run-campaign
 ```
 
-The campaign follows the [sustained schedule and scoring rules](BENCHMARK_CONTRACT.md#sustained-load). After checking conformance and before each receiver trial, k6 runs a fresh calibration at 125% of that trial's rate over the private network. The target exposes the counting responder on port 8074 and the selected receiver on its assigned port in 8070–8073 to the generator. Control requests stay on loopback.
+The campaign follows the [sustained schedule and scoring rules](BENCHMARK_CONTRACT.md#sustained-load). The seven measurements take 21 minutes. Including the initial route check, calibration and warm-ups, scheduled traffic takes 32 minutes 40 seconds. After each conformance check, k6 qualifies the private route at 10,000 requests/s before measuring the receiver. The generator reaches the counting responder on port 8074 and the selected receiver on its assigned port in 8070–8073 or 8075–8077. Control requests stay on loopback.
 
 ## Read results and verify cleanup
 
-Keep the printed run ID. Each run has its own directory under `~/.local/state/rtb-ingress-benchmark/aws-sustained/`. Check `runner.log` for progress. After verifying the downloaded evidence, the launcher writes `result.json` with the initial calibration and final status. For a campaign, `campaign.json` contains the trial order and bounds. The private `evidence.tar.gz` archive includes per-trial reports, minute latencies, CPU and memory samples and any failed observations collected before transfer. Keep the archive and `aws.json` private. The launcher does not update the dashboard.
+Keep the printed run ID. Each run has its own directory under `~/.local/state/rtb-ingress-benchmark/aws-sustained/`. Check `runner.log` for progress. After verifying the downloaded evidence, the launcher writes `result.json` with the initial calibration and final status. For a campaign, `campaign.json` contains the trial order and individual outcomes. The private `evidence.tar.gz` archive includes per-trial reports, minute latencies, CPU and memory samples and any failed observations collected before transfer. Keep the archive and `aws.json` private. The launcher does not update the dashboard.
 
-In a campaign, `RECEIVER_HOLD` skips further trials for that receiver and keeps the other receivers on schedule. The launcher verifies the remaining schedule and evidence before saving a `PARTIAL` result. It exits nonzero so you can review individual outcomes in `campaign.json`. A shared failure such as a failed calibration stops the entire campaign with `HOLD`. Check the archived trial and calibration logs before retrying. The generator has its own machine, but the receiver and Kafka still share the target. Attribute bounds to that setup.
+A `COMPLETE` campaign can include both `PASS` and `FAIL`. A `RECEIVER_HOLD` leaves that receiver unscored and keeps the others on schedule. The launcher verifies the remaining evidence before saving a `PARTIAL` result and exiting nonzero. A shared failure such as a failed calibration stops the campaign with `HOLD`. Check the archived trial and calibration logs before retrying. The receiver and Kafka share the target host. One pass describes their performance at this rate and cannot establish maximum capacity.
 
 The launcher attempts cleanup on exit. If cleanup is unconfirmed, restore access to the same AWS account and use the same local run record. Replace `RUN_ID` with the printed sustained run ID.
 
@@ -62,4 +62,4 @@ The launcher attempts cleanup on exit. If cleanup is unconfirmed, restore access
 python3 scripts/run-aws-sustained.py --cleanup RUN_ID
 ```
 
-The guests schedule shutdown at startup after 70 minutes for calibration, 150 minutes for the Go diagnostic or 16 hours for a campaign. This fallback depends on successful startup and does not remove security groups. If the record is lost or cleanup fails, verify the matching `Purpose=RTBSustained` and `RunId=<run-id>` tags in `us-east-1`. Check that both instances terminated and their root volumes and temporary security groups are gone. Charges can continue while resources remain.
+The guests schedule shutdown at startup after 70 minutes for calibration, 150 minutes for the Go diagnostic or 180 minutes for a campaign. This fallback depends on successful startup and does not remove security groups. If the record is lost or cleanup fails, verify the matching `Purpose=RTBSustained` and `RunId=<run-id>` tags in `us-east-1`. Check that both instances terminated and their root volumes and temporary security groups are gone. Charges can continue while resources remain.

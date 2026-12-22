@@ -29,7 +29,7 @@ def endpoints():
 def window(port):
     fixed = {"PREALLOCATED_VUS": "400", "MAX_VUS": "400", "LMT_PERCENT": "0",
              "BLOCKED_IP_PERCENT": "0", "TRAFFIC_RATES": ""}
-    if (not re.fullmatch("807[0-4]", port) or os.environ.get("VUS")
+    if (not re.fullmatch("807[0-7]", port) or os.environ.get("VUS")
             or any(os.environ.get(key) != value for key, value in fixed.items())):
         raise ValueError("Expected a sustained receiver or calibration port and fixed traffic controls")
     duration, rate = os.environ["DURATION"], os.environ["RATE"]
@@ -39,15 +39,13 @@ def window(port):
         raise ValueError("The Go diagnostic can target only Go or the counting responder")
     if minutes is None and (duration, rate) == ("10s", "3000"):
         return duration, rate, "", 10
-    if diagnostic:
-        allowed_minutes = ("1",) if port == "8074" else ("3",)
-        minimum = maximum = 12500 if port == "8074" else 10000
-    elif port == "8074":
-        allowed_minutes, minimum, maximum = ("1",), 3750, 25000
+    if port == "8074":
+        expected_minutes = "1"
+        rates = ("12500",) if diagnostic else ("3750", "10000")
     else:
-        allowed_minutes, minimum, maximum = ("3", "10", "30"), 3000, 20000
-    if (minutes not in allowed_minutes or duration != f"{minutes}m"
-            or not re.fullmatch("[1-9][0-9]{3,4}", rate) or not minimum <= int(rate) <= maximum):
+        expected_minutes = "3"
+        rates = ("10000",) if diagnostic else ("8000",)
+    if minutes != expected_minutes or duration != f"{minutes}m" or rate not in rates:
         raise ValueError("Unexpected sustained rate, duration or minute count for this port")
     return duration, rate, f"SUSTAINED_MINUTES={minutes}", 60 * int(minutes)
 

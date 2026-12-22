@@ -128,18 +128,19 @@ case "$BENCHMARK_WORKLOAD" in
   standard) ;;
   sustained-trial|go-kafka-trial)
     sustained_trial=true
-    [[ "${#SERVICES[@]}" == 1 && "${SERVICES[0]}" =~ ^(quarkus-receiver(-native)?|go-receiver|rust-receiver)$ &&
-       "$REPEATS" == 1 && "$RATE" =~ ^[1-9][0-9]{3,4}$ && "$RATE" -ge 3000 && "$RATE" -le 20000 &&
-       "${DURATION:-}" =~ ^(3|10|30)m$ && -z "${VUS:-}$TRAFFIC_RATES" &&
+    # validate_service_set checks strict-1 eligibility for every workload.
+    [[ "${#SERVICES[@]}" == 1 && "$REPEATS" == 1 &&
+       "${DURATION:-}" == 3m && -z "${VUS:-}$TRAFFIC_RATES" &&
        "${COMPOSE_PROJECT_NAME:-}" =~ ^rtb-sustained-[a-f0-9]{24}$ ]] ||
       fail_guardrail "Use BENCHMARK_WORKLOAD=sustained to schedule isolated trials"
     export PREALLOCATED_VUS="${PREALLOCATED_VUS:-400}" MAX_VUS="${MAX_VUS:-400}"
     export K6_NO_USAGE_REPORT=true
     BENCHMARK_KAFKA_LINGER_MS="${BENCHMARK_KAFKA_LINGER_MS:-0}"
     if [[ "$BENCHMARK_WORKLOAD" == go-kafka-trial ]]; then
-      [[ "${SERVICES[0]}" == go-receiver && "$RATE" == 10000 && "$DURATION" == 3m &&
-         "$BENCHMARK_KAFKA_LINGER_MS" =~ ^[01]$ ]] ||
+      [[ "${SERVICES[0]}" == go-receiver && "$RATE" == 10000 && "$BENCHMARK_KAFKA_LINGER_MS" =~ ^[01]$ ]] ||
         fail_guardrail "Go diagnostics require only go-receiver at 10000/s for 3m with 0 or 1 ms linger"
+    elif [[ "$RATE" != 8000 ]]; then
+      fail_guardrail "Sustained comparisons require 8000/s for 3m"
     fi
     ;;
   level4)

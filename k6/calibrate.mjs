@@ -25,11 +25,11 @@ if (awsSustained) {
 }
 const transport = awsSustained ? 'k6/remote_sustained.py' : 'k6/remote.py';
 if (sustained) {
-    const rate = Number(process.env.RATE);
+    const allowedRates = goTrial ? ['12500'] : ['3750', '10000'];
     if (rates || sustained !== '1' || process.env.DURATION !== '1m'
-        || !Number.isInteger(rate) || rate < 3750 || rate > 25000 || (goTrial && rate !== 12500)
+        || !allowedRates.includes(process.env.RATE)
         || process.env.PREALLOCATED_VUS !== '400' || process.env.MAX_VUS !== '400') {
-        throw new Error('Sustained calibration requires one minute at 125% load and 400 fixed VUs');
+        throw new Error('Sustained calibration requires one minute at an approved rate and 400 fixed VUs');
     }
 }
 

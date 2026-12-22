@@ -25,7 +25,7 @@ class CampaignTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.directory = Path(tmp.name)
-        self.trial = Trial("go-receiver", "scout", 3000, 3, 1)
+        self.trial = Trial("go-receiver")
 
     def test_preflight_rejects_remote_execution_or_changed_workload(self):
         for key, value in (("BENCHMARK_TARGET_IP", "10.0.0.2"), ("DOCKER_HOST", "tcp://example.invalid"),
@@ -35,28 +35,22 @@ class CampaignTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     sustained.environment()
 
-    def test_trial_isolation_reuse_and_failed_evidence_retention(self):
-        launched = []
-
-        def launch(env, log, minutes):
-            launched.append(env)
-            return 0
-
-        with patch.object(sustained, "execute", launch), patch.object(sustained, "inputs", return_value={}), \
-                patch.object(sustained, "evaluate", side_effect=[
-                    {"status": "PASS", "reasons": [], "minutes": []} for _ in SERVICES
-                ] + [{"status": "HOLD", "reasons": ["incomplete"], "minutes": []}]), redirect_stdout(io.StringIO()):
+    def test_fresh_project_per_receiver_and_isolated_evidence_retention(self):
+        results = [{"status": "PASS", "reasons": []} for _ in SERVICES]
+        results[2] = {"status": "RECEIVER_HOLD", "reasons": ["dropped start"]}
+        with patch.object(sustained, "execute", return_value=0) as execute, redirect_stdout(io.StringIO()), \
+                patch.object(sustained, "inputs", return_value={}), patch.object(sustained, "evaluate", side_effect=results):
             self.assertEqual(sustained.run_campaign({}, self.directory), 1)
-        self.assertEqual(len({e["COMPOSE_PROJECT_NAME"] for e in launched}), 5)
-        self.assertEqual([e["BENCHMARK_SERVICES"] for e in launched[:4]], list(SERVICES))
-        self.assertNotIn("BENCHMARK_CONFORMANCE_REPORT", launched[0])
-        second = launched[4]
-        self.assertEqual(second["BENCHMARK_CONFORMANCE_REPORT"],
-                         str(Path(launched[1]["OUT_DIR"]) / "conformance" / "summary.json"))
+        launched = [call.args[0] for call in execute.call_args_list]
+        self.assertEqual(len({e["COMPOSE_PROJECT_NAME"] for e in launched}), len(SERVICES))
+        self.assertEqual([e["BENCHMARK_SERVICES"] for e in launched], list(SERVICES))
+        for env in launched:
+            self.assertEqual((env["RATE"], env["DURATION"]), ("8000", "3m"))
+            self.assertNotIn("BENCHMARK_CONFORMANCE_REPORT", env)
         report = json.loads((self.directory / "campaign.json").read_text())
-        self.assertEqual(report["observations"][-1]["reasons"], ["incomplete"])
-        self.assertTrue(all(r["status"] == "HOLD" for r in report["results"].values()))
-        self.assertTrue((Path(second["OUT_DIR"]) / "trial.json").is_file())
+        self.assertEqual(report["status"], "PARTIAL")
+        self.assertEqual(report["observations"][2]["reasons"], ["dropped start"])
+        self.assertEqual(json.loads((Path(launched[2]["OUT_DIR"]) / "trial.json").read_text()), results[2])
 
     def test_drift_during_measurement_invalidates_observation(self):
         with patch.object(sustained, "execute", return_value=0), redirect_stdout(io.StringIO()), \
@@ -92,8 +86,8 @@ class CampaignTests(unittest.TestCase):
             "delivery_mode=confirm\nkafka_enabled=true\ncpu_method=counter-through-settlement\n")
         calibration = directory / "calibration"
         calibration.mkdir()
-        (calibration / "calibration-run-01-summary.json").write_text(json.dumps(summary(3750, 1)))
-        (calibration / "calibration-run-01-summary.count").write_text("225000")
+        (calibration / "calibration-run-01-summary.json").write_text(json.dumps(summary(10000, 1)))
+        (calibration / "calibration-run-01-summary.count").write_text("600000")
 
         def write(name, value):
             (directory / (name + ".json")).write_text(json.dumps(value))
@@ -108,13 +102,13 @@ class CampaignTests(unittest.TestCase):
         measured = summary()
         measured["metrics"]["dropped_iterations"]["count"] = drops
         write("go-receiver-run-01-summary", measured)
-        for name, count in (("condition", 28000), ("run-00", 58000), ("run-01", 598000)):
+        for name, count in (("condition", 28000), ("run-00", 58000), ("run-01", 1498000)):
             write(f"go-receiver-{name}-settled", [dict(
                 admitted=count, admission_candidates=count, client_succeeded=count,
                 client_failed=0, abandoned_unknown=0, outstanding=0, admission_rejected=0,
                 admission_undecided=0, preparation_rejected=0, preparation_count=0, outstanding_bytes=0)])
         write("go-receiver-drain", {"passed": True, "aggregate_complete": True,
-                                    "aggregate": {"client_succeeded": 598000}})
+                                    "aggregate": {"client_succeeded": 1498000}})
         for role, name in (("receiver", "go-receiver"), ("kafka", "kafka")):
             write(name + "-container-inspect", [{"Id": name}])
             prefix = f"go-receiver-run-01-{role}"
@@ -132,15 +126,15 @@ class CampaignTests(unittest.TestCase):
         self.assertFalse((self.directory / "summary.json").exists())
         result = sustained.evaluate(self.directory, self.trial, 0)
         self.assertEqual(result["status"], "PASS", result["reasons"])
-        self.assertEqual(result["resources"]["requests_per_cpu_second"], 6000)
+        self.assertEqual(result["resources"]["requests_per_cpu_second"], 16000)
         self.assertEqual(result["resources"]["receiver_mem_max_bytes"], 20 * 2**20)
         self.assertIsNone(result["resources"]["kafka_throttled_seconds"])
         measured = summary()
-        measured["metrics"]["http_req_duration{minute:2_3000}"]["p(99)"] = 5.001
+        measured["metrics"]["http_req_duration{minute:2_8000}"]["p(99)"] = 5.001
         (self.directory / "go-receiver-run-01-summary.json").write_text(json.dumps(measured))
         self.assertEqual(sustained.evaluate(self.directory, self.trial, 0)["status"], "FAIL")
         self.assertEqual(sustained.evaluate(self.directory, self.trial, 1)["status"], "HOLD")
-        (self.directory / "calibration/calibration-run-01-summary.count").write_text("224999")
+        (self.directory / "calibration/calibration-run-01-summary.count").write_text("599999")
         self.assertEqual(sustained.evaluate(self.directory, self.trial, 0)["status"], "HOLD")
 
     def test_shared_pressure_or_missing_telemetry_stops_scoring(self):
@@ -168,11 +162,11 @@ class CampaignTests(unittest.TestCase):
         path = directory / "go-receiver-run-01-summary.json"
         window = json.loads(path.read_text())
         for field, key, value in (("dropped_iterations", "count", 2), ("vus_max", "min", 399),
-                                  ("traffic_start_ms{minute:2_3000}", "max", 119000)):
+                                  ("traffic_start_ms{minute:2_8000}", "max", 119000)):
             with self.subTest(field=field):
                 metrics = window["metrics"] | {field: window["metrics"][field] | {key: value}}
                 path.write_text(json.dumps({"metrics": metrics}))
                 self.assertEqual(sustained.evaluate(directory, trial, 99)["status"], "HOLD")
         path.write_text(json.dumps(window))
-        (directory / "calibration/calibration-run-01-summary.count").write_text("224999")
+        (directory / "calibration/calibration-run-01-summary.count").write_text("599999")
         self.assertEqual(sustained.evaluate(directory, trial, 99)["status"], "HOLD")

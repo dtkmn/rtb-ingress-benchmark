@@ -69,7 +69,7 @@ function sustainedTarget() {
         || !octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return false;
     const [a, b] = octets;
     if (!(a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168))) return false;
-    const ports = SUSTAINED_MINUTES === '1' ? [8074] : [8070, 8071, 8072, 8073];
+    const ports = SUSTAINED_MINUTES === '1' ? [8074] : [8070, 8071, 8072, 8073, 8075, 8076, 8077];
     if (!SUSTAINED_MINUTES) ports.push(8074); // Both calibration and receiver warm-ups.
     return ports.some(port => BASE_URL === `http://${ip}:${port}`);
 }
@@ -93,8 +93,9 @@ function buildOptions() {
         base.maxRedirects = 0;
     }
     if (SUSTAINED_MINUTES) {
-        if (!['1', '3', '10', '30'].includes(SUSTAINED_MINUTES) || DURATION !== SUSTAINED_MINUTES + 'm'
-            || !Number.isInteger(RATE) || RATE < 3000 || RATE > (SUSTAINED_MINUTES === '1' ? 25000 : 20000)) {
+        const supported = (SUSTAINED_MINUTES === '1' && [3750, 10000, 12500].includes(RATE))
+            || (SUSTAINED_MINUTES === '3' && [8000, 10000].includes(RATE));
+        if (!supported || DURATION !== SUSTAINED_MINUTES + 'm') {
             throw new Error('Sustained traffic requires a supported duration and rate');
         }
         base.thresholds.valid_responses = ['rate==1'];

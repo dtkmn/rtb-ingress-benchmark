@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from . import go_kafka_diagnostic as diagnostic, sustained
-from .lib.sustained_plan import SERVICES, SCOUT_RATES, Trial
+from .lib.sustained_plan import SERVICES, Trial
 
 
 @dataclass(frozen=True)
@@ -35,8 +35,8 @@ class Profile:
 
     @property
     def calibration_rate(self):
-        rate = diagnostic.TRIAL.rate if self.mode == "go-diagnostic" else SCOUT_RATES[0]
-        return (5 * rate + 3) // 4
+        # The initial route check is separate from the calibration before each trial.
+        return 12500 if self.mode == "go-diagnostic" else 3750
 
     @property
     def identity(self):
@@ -99,7 +99,7 @@ def check_calibration_transport(directory):
 
 
 def check_bindings(inspect, port):
-    if port not in ("8070", "8071", "8072", "8073"):
+    if port not in ("8070", "8071", "8072", "8073", "8075", "8076", "8077"):
         raise ValueError("Unexpected receiver port")
     container, = json.loads(Path(inspect).read_text())
     bindings = container["NetworkSettings"]["Ports"]["8080/tcp"]
@@ -148,8 +148,7 @@ def run(profile, target, generator, output):
         checks = [diagnostic.environment(base, output, linger, check=True) for linger in diagnostic.LINGER_VALUES]
         runner = diagnostic.run
     else:
-        checks = [sustained.trial_env(base, Trial(service, "scout", SCOUT_RATES[0], 3, 1), output, check=True)
-                  for service in SERVICES]
+        checks = [sustained.trial_env(base, Trial(service), output, check=True) for service in SERVICES]
         runner = sustained.run_campaign
     for env in checks:
         subprocess.run(sustained.MATRIX, env=env, check=True, timeout=60)

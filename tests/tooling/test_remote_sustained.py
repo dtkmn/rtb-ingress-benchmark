@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HOSTS = dict(BENCHMARK_AWS_SUSTAINED="1", BENCHMARK_WORKLOAD="sustained-trial",
              BENCHMARK_K6_HOST="10.0.0.2", BENCHMARK_TARGET_IP="10.0.0.3")
 FIXED = dict(PREALLOCATED_VUS="400", MAX_VUS="400", TRAFFIC_RATES="", LMT_PERCENT="0", BLOCKED_IP_PERCENT="0")
-TRIAL = dict(RATE="4500", DURATION="3m", SUSTAINED_MINUTES="3")
+TRIAL = dict(RATE="8000", DURATION="3m", SUSTAINED_MINUTES="3")
 CALIBRATION = dict(RATE="3750", DURATION="1m", SUSTAINED_MINUTES="1")
 GO_MODE = dict(BENCHMARK_WORKLOAD="go-kafka-trial", BENCHMARK_AWS_GO_DIAGNOSTIC="1")
 
@@ -49,10 +49,10 @@ class TransportTests(unittest.TestCase):
         self.ssh.assert_not_called()
 
     def test_invalid_schedule_or_filter_never_starts_ssh(self):
-        for port, settings in (("8074", TRIAL), ("8071", CALIBRATION), ("8075", TRIAL), ("8070;", TRIAL),
-                               ("8070", {"DURATION": "10s", "RATE": "3001"}),
-                               ("8074", CALIBRATION | {"RATE": "3749"}), ("8074", CALIBRATION | {"RATE": "25001"}),
-                               ("8072", TRIAL | {"DURATION": "10m"}), ("8070", TRIAL | {"RATE": "20001"}),
+        for port, settings in (("8074", TRIAL), ("8071", CALIBRATION), ("8078", TRIAL), ("8070;", TRIAL),
+                               ("8070", {"DURATION": "10s", "RATE": "3001"}), ("8072", dict(TRIAL, DURATION="10m")),
+                               ("8074", dict(CALIBRATION, RATE="12500")), ("8072", dict(TRIAL, RATE="10000")),
+                               ("8072", dict(TRIAL, DURATION="10m", SUSTAINED_MINUTES="10")),
                                ("8070", TRIAL | {"RATE": "3000;false"}), ("8072", TRIAL | {"VUS": "100"}),
                                ("8073", TRIAL | {"TRAFFIC_RATES": "1,2,3"}), ("8073", TRIAL | {"MAX_VUS": "401"}),
                                ("8070", TRIAL | {"LMT_PERCENT": "1"}), ("8072", TRIAL | {"BLOCKED_IP_PERCENT": "1"})):
@@ -68,7 +68,7 @@ class TransportTests(unittest.TestCase):
             with self.subTest(mismatch=mismatch), self.assertRaises(ValueError):
                 self.invoke("--check", **mismatch)
         for port, settings in (("8073", dict(DURATION="10s", RATE="3000")),
-                               ("8070", dict(TRIAL, RATE="10000")), ("8072", TRIAL), ("8074", CALIBRATION),
+                               ("8076", dict(TRIAL, RATE="10000")), ("8072", TRIAL), ("8074", CALIBRATION),
                                ("8072", dict(RATE="10000", DURATION="10m", SUSTAINED_MINUTES="10")),
                                ("8074", dict(TRIAL, RATE="12500"))):
             with self.subTest(port=port, settings=settings), self.assertRaises(ValueError):
@@ -80,11 +80,11 @@ class TransportTests(unittest.TestCase):
         digest = hashlib.sha256((ROOT / "k6/load-test.js").read_bytes()).hexdigest()
         warmup = dict(DURATION="10s", RATE="3000")
         for port, settings, seconds in (("8070", warmup, 10), ("8074", warmup, 10),
-                                        ("8074", CALIBRATION, 60), ("8071", TRIAL, 180),
-                                        ("8072", dict(RATE="3000", DURATION="10m", SUSTAINED_MINUTES="10"), 600),
-                                        ("8073", dict(RATE="20000", DURATION="30m", SUSTAINED_MINUTES="30"), 1800)):
+                                        ("8074", CALIBRATION, 60), ("8074", dict(CALIBRATION, RATE="10000"), 60),
+                                        ("8071", TRIAL, 180), ("8072", TRIAL, 180), ("8073", TRIAL, 180),
+                                        ("8075", TRIAL, 180), ("8076", TRIAL, 180), ("8077", TRIAL, 180)):
             with self.subTest(port=port, settings=settings):
-                code = 99 if seconds == 1800 else 0
+                code = 99 if port == "8073" else 0
                 self.ssh.return_value.returncode = code
                 self.assertEqual(self.invoke(port, settings), code)
                 args, kwargs = self.ssh.call_args
@@ -93,7 +93,8 @@ class TransportTests(unittest.TestCase):
                 self.assertNotIn("fixture-only", str(self.ssh.call_args))
                 script = kwargs["input"].decode()
                 self.assertIn(f"{digest}  k6/load-test.js", script)
-                self.assertIn(f"BASE_URL=http://10.0.0.3:{port} DURATION={settings['DURATION']}", script)
+                self.assertIn(f"BASE_URL=http://10.0.0.3:{port} DURATION={settings['DURATION']} "
+                              f"RATE={settings['RATE']} ", script)
                 self.assertIn("BENCHMARK_AWS_SUSTAINED=1 BENCHMARK_TARGET_IP=10.0.0.3", script)
                 self.assertIn("PREALLOCATED_VUS=400 MAX_VUS=400 LMT_PERCENT=0 BLOCKED_IP_PERCENT=0", script)
                 self.assertEqual("SUSTAINED_MINUTES=" in script, seconds != 10)
@@ -131,8 +132,12 @@ class GeneratorTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("k6"), "requires k6 inspect")
     def test_script_accepts_only_explicit_private_target_and_matching_ports(self):
         for port, settings, valid in (("8070", TRIAL, True), ("8074", CALIBRATION, True),
+                                      ("8074", dict(CALIBRATION, RATE="10000"), True),
+                                      ("8074", dict(CALIBRATION, RATE="12500"), True),
+                                      ("8072", dict(TRIAL, RATE="10000"), True),
                                       ("8073", dict(DURATION="10s", RATE="3000"), True),
-                                      ("8074", TRIAL, False), ("8070", CALIBRATION, False),
+                                      ("8075", TRIAL, True), ("8076", TRIAL, True), ("8077", TRIAL, True),
+                                      ("8078", TRIAL, False), ("8074", TRIAL, False), ("8070", CALIBRATION, False),
                                       ("8070", TRIAL | {"BENCHMARK_AWS_SUSTAINED": "0"}, False),
                                       ("8070", TRIAL | {"BENCHMARK_TARGET_IP": "10.0.0.4"}, False),
                                       ("8070", TRIAL | {"BENCHMARK_TARGET_IP": "203.0.113.4",
@@ -146,6 +151,8 @@ class GeneratorTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, valid, result.stderr)
                 if valid:
                     self.assertEqual(json.loads(result.stdout)["maxRedirects"], 0)
+                else:
+                    self.assertIn("Sustained traffic requires an approved target", result.stderr)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node.js")
     def test_calibration_uses_distinct_remote_windows_and_counts_warmup(self):

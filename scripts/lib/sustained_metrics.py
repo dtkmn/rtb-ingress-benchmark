@@ -59,8 +59,8 @@ def assess(summary: dict, rate: int, minutes: int) -> dict:
     dropped = None
     drops_only = False
     try:
-        if (type(minutes) is not int or minutes not in (1, 3, 10, 30)
-                or type(rate) is not int or not 3000 <= rate <= (25000 if minutes == 1 else 20000)):
+        if (type(minutes) is not int or type(rate) is not int
+                or (minutes, rate) not in ((1, 3750), (1, 10000), (1, 12500), (3, 8000), (3, 10000))):
             raise ValueError("invalid sustained rate or duration")
         metrics = summary["metrics"]
         dropped = _count(metrics, "dropped_iterations")
