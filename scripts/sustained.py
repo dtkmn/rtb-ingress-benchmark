@@ -195,13 +195,17 @@ def execute(env, log, minutes):
                 cleanup(env, log)
 
 
-def run_campaign(base, output, *, external=None, services=SERVICES):
-    if services != SERVICES and (external or services != H2O_ONLY):
-        raise ValueError("Only the local C + H2O trial may use a separate schedule")
+def run_campaign(base, output, *, external=None, services=None):
+    if external is not None and services is not None:
+        raise ValueError("The AWS mode owns its receiver schedule")
+    if services is None:
+        services = external.services if external else SERVICES
+    if services not in (SERVICES, H2O_ONLY):
+        raise ValueError("Unexpected sustained receiver schedule")
     sequence = []
 
     def snapshot():
-        return inputs(external.files) if external else inputs(services=services)
+        return inputs(external.files if external else (), services=services)
 
     protocol = {"scope": external.scope if external else "Local receiver plus Kafka. Receiver-only attribution withheld",
                 "p99_ms": P99_LIMIT_MS, "vus": 400, "rate": RATE, "minutes": MINUTES, "services": services,

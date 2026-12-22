@@ -10,6 +10,7 @@ const VALID_RESPONSES = new Rate('valid_responses');
 const BASE_URL = (__ENV.BASE_URL || 'http://localhost:8070').replace(/\/$/, '');
 const TRAFFIC_RATES = __ENV.TRAFFIC_RATES || '';
 const SUSTAINED_MINUTES = __ENV.SUSTAINED_MINUTES || '';
+const AWS_H2O_ONLY = __ENV.BENCHMARK_AWS_H2O_ONLY;
 const VUS = Number(__ENV.VUS || 50);
 const DURATION = __ENV.DURATION || (TRAFFIC_RATES ? '90s' : '30s');
 const RATE = Number(__ENV.RATE || 0);
@@ -61,7 +62,7 @@ const PHASES = variablePhases();
 
 function sustainedTarget() {
     if (__ENV.BENCHMARK_AWS_SUSTAINED === undefined) {
-        return /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(BASE_URL);
+        return AWS_H2O_ONLY === undefined && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(BASE_URL);
     }
     const ip = __ENV.BENCHMARK_TARGET_IP || '';
     const octets = ip.split('.').map(Number);
@@ -69,6 +70,12 @@ function sustainedTarget() {
         || !octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) return false;
     const [a, b] = octets;
     if (!(a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168))) return false;
+    if (AWS_H2O_ONLY !== undefined) {
+        if (AWS_H2O_ONLY !== '1' || __ENV.BENCHMARK_AWS_GO_DIAGNOSTIC !== undefined) return false;
+        if (SUSTAINED_MINUTES === '1') return BASE_URL === `http://${ip}:8074` && [3750, 10000].includes(RATE);
+        if (SUSTAINED_MINUTES === '3') return BASE_URL === `http://${ip}:8079` && RATE === 8000;
+        return !SUSTAINED_MINUTES && (BASE_URL === `http://${ip}:8074` || BASE_URL === `http://${ip}:8079`);
+    }
     const ports = SUSTAINED_MINUTES === '1' ? [8074] : [8070, 8071, 8072, 8073, 8075, 8076, 8077];
     if (!SUSTAINED_MINUTES) ports.push(8074); // Both calibration and receiver warm-ups.
     return ports.some(port => BASE_URL === `http://${ip}:${port}`);
@@ -84,7 +91,7 @@ function buildOptions() {
         },
     };
 
-    if (SUSTAINED_MINUTES || __ENV.BENCHMARK_AWS_SUSTAINED !== undefined) {
+    if (SUSTAINED_MINUTES || __ENV.BENCHMARK_AWS_SUSTAINED !== undefined || AWS_H2O_ONLY !== undefined) {
         if (!sustainedTarget() || TRAFFIC_RATES || __ENV.VUS || PREALLOCATED_VUS !== 400 || MAX_VUS !== 400
             || LMT_PERCENT !== 0 || BLOCKED_IP_PERCENT !== 0
             || (!SUSTAINED_MINUTES && (DURATION !== '10s' || RATE !== 3000))) {

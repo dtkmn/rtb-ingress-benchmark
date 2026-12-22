@@ -52,7 +52,9 @@ class AwsSustainedTests(unittest.TestCase):
         self.invoke()
         self.assertIn("Offline preview", self.stdout.getvalue())
         self.assertIn("--run-go-diagnostic", self.stdout.getvalue())
+        self.assertIn("--run-h2o-only", self.stdout.getvalue())
         for args in (("--run",), ("--run-campaign", "--run-calibration"), ("--cleanup", "../other"),
+                     ("--run-h2o",), ("--run-h2o-only", "--run-campaign"),
                      ("--run-go",), ("--run-go-diagnostic", "--run-campaign"),
                      ("--run-go-diagnostic", "--cleanup", RUN)):
             with self.subTest(args=args), self.assertRaises((SystemExit, ValueError)):
@@ -66,7 +68,7 @@ class AwsSustainedTests(unittest.TestCase):
         self.cloud.return_value = {"Account": "test"}
         with patch.object(launcher, "benchmark", side_effect=KeyboardInterrupt), \
                 patch.object(launcher.HOSTS, "cleanup") as cleanup:
-            for mode in ("calibration", "go-diagnostic"):
+            for mode in ("calibration", "go-diagnostic", "h2o-only"):
                 with self.assertRaises(KeyboardInterrupt):
                     self.invoke("--run-" + mode)
                 state, = cleanup.call_args.args
@@ -83,7 +85,7 @@ class AwsSustainedTests(unittest.TestCase):
 
     def test_only_the_requested_mode_and_ports_are_launched(self):
         for mode, ports, budget in (("calibration", ["8074"], 70), ("campaign", ["8070-8077"], 180),
-                                    ("go-diagnostic", ["8072", "8074"], 150)):
+                                    ("go-diagnostic", ["8072", "8074"], 150), ("h2o-only", ["8074", "8079"], 105)):
             with self.subTest(mode=mode):
                 state = dict(run=RUN, revision=REVISION, mode=mode, operator="192.0.2.8")
                 out = self.root / mode
@@ -127,7 +129,7 @@ class AwsSustainedTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True), patch.object(target, "verify_checkout"), \
                 patch("subprocess.run", command), patch.object(sustained, "pin_socket") as pin, \
                 patch.object(sustained, "run_campaign") as measure:
-            for mode, drops in (("calibration", 0), ("campaign", 1), ("go-diagnostic", 1)):
+            for mode, drops in (("calibration", 0), ("campaign", 1), ("go-diagnostic", 1), ("h2o-only", 1)):
                 out = self.root / mode
                 args = target.Profile(RUN, REVISION, mode), TARGET["private"], GENERATOR["private"], out
                 if drops:
@@ -139,13 +141,34 @@ class AwsSustainedTests(unittest.TestCase):
             pin.assert_not_called()
             measure.assert_not_called()
 
+    def test_h2o_only_target_checks_and_runs_the_same_single_receiver(self):
+        profile = target.Profile(RUN, REVISION, "h2o-only")
+        out = self.root / "host"
+        with (
+            patch.dict(os.environ, {}, clear=True), patch.object(target, "verify_checkout"),
+            patch("subprocess.run") as command, patch.object(sustained, "pin_socket"),
+            patch.object(target, "check_calibration_transport"), patch.object(sustained, "calibration", return_value={}),
+            patch.object(sustained, "inputs", return_value={}) as inputs,
+            patch.object(sustained, "execute", return_value=99) as execute,
+            patch.object(sustained, "evaluate", return_value={"status": "RECEIVER_HOLD", "reasons": []}),
+            patch.object(target.Profile, "verify_trial"),
+        ):
+            self.assertEqual(target.run(profile, TARGET["private"], GENERATOR["private"], out), 0)
+        check, = [call.kwargs["env"] for call in command.call_args_list if call.args[0] == sustained.MATRIX]
+        execute.assert_called_once()
+        for env, validate in ((check, "1"), (execute.call_args.args[0], "0")):
+            self.assertEqual((env["BENCHMARK_AWS_H2O_ONLY"], env["BENCHMARK_VALIDATE_ONLY"]), ("1", validate))
+            self.assertEqual((env["BENCHMARK_SERVICES"], env["RATE"], env["DURATION"]), ("c-h2o-receiver", "8000", "3m"))
+        inputs.assert_called_with(profile.files, services=("c-h2o-receiver",))
+        self.assertEqual(json.loads((out / "result.json").read_text())["status"], "PARTIAL")
+
     def add_campaign(self, reports, profile, variant):
         observations = []
 
         def classify(trial):
             service = trial.service
             name = f"{len(observations)+1:03d}-{trial.stage}-{service}-{trial.rate}"
-            dropped = service == "go-receiver" and variant.startswith("isolated")
+            dropped = service in ("go-receiver", "c-h2o-receiver") and variant.startswith("isolated")
             status = "RECEIVER_HOLD" if dropped else "FAIL" if service == SERVICES[0] else "PASS"
             directory = self.root / variant / name
             directory.mkdir()
@@ -195,7 +218,7 @@ class AwsSustainedTests(unittest.TestCase):
             reports.update({f"{name}/{key}": value for key, value in files.items()})
             return status
 
-        outcomes = campaign(classify)
+        outcomes = campaign(classify, services=profile.services)
         if variant in ("truncated", "isolated-truncated"):
             observations.pop()
         elif variant == "old-schedule":
@@ -203,16 +226,18 @@ class AwsSustainedTests(unittest.TestCase):
         status = "PARTIAL" if variant.startswith("isolated") else "COMPLETE"
         reports["result.json"]["status"] = "COMPLETE" if variant == "isolated-overclaim" else status
         reports["campaign.json"] = dict(profile.identity, observations=observations, results=outcomes, status=status,
-                                        services=SERVICES, rate=8000, minutes=3)
+                                        services=profile.services, rate=8000, minutes=3)
 
     def test_evidence_bound_to_run_calibration_and_complete_schedule(self):
         campaigns = ("campaign", "truncated", "old-schedule", "missing-trial", "changed-minute", "isolated", "isolated-wrong-exit",
                      "isolated-no-marker", "isolated-truncated", "isolated-overclaim")
-        for variant in (*campaigns, "calibration", "wrong-id", "count", "failed"):
+        h2o = ("h2o-only", "isolated-h2o", "h2o-wrong-list")
+        for variant in (*campaigns, *h2o, "calibration", "wrong-id", "count", "failed"):
             with self.subTest(variant=variant):
                 out = self.root / variant
                 out.mkdir()
-                profile = target.Profile(RUN, REVISION, "campaign" if variant in campaigns else "calibration")
+                mode = "h2o-only" if variant in h2o else "campaign" if variant in campaigns else "calibration"
+                profile = target.Profile(RUN, REVISION, mode)
                 data = summary(3750, 1)
                 result = dict(profile.identity, status="PASS", calibration=assess(data, 3750, 1))
                 reports = {"result.json": result, "calibration/calibration-run-01-summary.json": data,
@@ -221,24 +246,32 @@ class AwsSustainedTests(unittest.TestCase):
                            "../outside": "unused"}
                 if variant == "wrong-id":
                     result["run"] = "c" * 24
-                if profile.mode == "campaign":
+                if profile.mode != "calibration":
                     self.add_campaign(reports, profile, variant)
+                if variant == "h2o-wrong-list":
+                    reports["campaign.json"]["services"] = SERVICES
                 with tarfile.open(out / "evidence.tar.gz", "w:gz") as archive:
                     for name, body in reports.items():
                         raw = (body if isinstance(body, str) else json.dumps(body)).encode()
                         item = tarfile.TarInfo("aws-sustained/" + name)
                         item.size = len(raw)
                         archive.addfile(item, io.BytesIO(raw))
-                if variant in ("campaign", "calibration"):
+                if variant in ("campaign", "calibration", "h2o-only"):
                     launcher.read_evidence(out, profile, 0)
                     self.assertTrue((out / "result.json").is_file())
-                elif variant == "isolated":
+                elif variant == "h2o-wrong-list":
+                    with self.assertRaisesRegex(ValueError, "receiver set"):
+                        launcher.read_evidence(out, profile, 0)
+                elif variant in ("isolated", "isolated-h2o"):
                     with self.assertRaisesRegex(RuntimeError, "PARTIAL"):
                         launcher.read_evidence(out, profile, 0)
                     self.assertEqual(json.loads((out / "result.json").read_text())["status"], "PARTIAL")
                     rows = json.loads((out / "campaign.json").read_text())["results"]
-                    self.assertEqual(rows["go-receiver"]["status"], "RECEIVER_HOLD")
-                    self.assertEqual(rows["rust-receiver"]["status"], "PASS")
+                    if variant == "isolated-h2o":
+                        self.assertEqual(rows, {"c-h2o-receiver": {"status": "RECEIVER_HOLD"}})
+                    else:
+                        self.assertEqual(rows["go-receiver"]["status"], "RECEIVER_HOLD")
+                        self.assertEqual(rows["rust-receiver"]["status"], "PASS")
                 else:
                     with self.assertRaises((OSError, ValueError, RuntimeError)):
                         launcher.read_evidence(out, profile, 99 if variant == "failed" else 0)
@@ -249,15 +282,20 @@ class AwsSustainedTests(unittest.TestCase):
     def test_bindings_and_trial_identity_must_match(self):
         path = self.root / "inspect.json"
         with patch.dict(os.environ, BENCHMARK_TARGET_IP=TARGET["private"]):
-            for port in ("8072", "8075", "8076", "8077"):
+            for port in ("8072", "8075", "8076", "8077", "8079"):
                 bindings = [{"HostIp": ip, "HostPort": port} for ip in ("127.0.0.1", TARGET["private"])]
                 path.write_text(json.dumps([{"NetworkSettings": {"Ports": {"8080/tcp": bindings}}}]))
-                target.check_bindings(path, port)
-            for port in ("8074", "8078"):
+                mode = {"BENCHMARK_AWS_H2O_ONLY": "1"} if port == "8079" else {}
+                with patch.dict(os.environ, BENCHMARK_AWS_SUSTAINED="1", **mode):
+                    target.check_bindings(path, port)
+            for port in ("8074", "8078", "8079"):
                 with self.assertRaisesRegex(ValueError, "Unexpected receiver port"):
                     target.check_bindings(path, port)
             with self.assertRaisesRegex(ValueError, "receiver bindings"):
                 target.check_bindings(path, "8073")
+            with patch.dict(os.environ, BENCHMARK_AWS_SUSTAINED="1", BENCHMARK_AWS_H2O_ONLY="1"):
+                with self.assertRaisesRegex(ValueError, "Unexpected receiver port"):
+                    target.check_bindings(path, "8077")
         profile = target.Profile(RUN, REVISION, "campaign")
         trial = Trial("go-receiver")
         (self.root / "calibration").mkdir()

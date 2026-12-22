@@ -10,7 +10,11 @@ import subprocess
 import sys
 
 from . import go_kafka_diagnostic as diagnostic, sustained
-from .lib.sustained_plan import SERVICES, Trial
+from .lib.sustained_plan import H2O_ONLY, SERVICES, Trial
+
+
+MODE_SERVICES = {"calibration": (), "campaign": SERVICES, "h2o-only": H2O_ONLY,
+                 "go-diagnostic": (diagnostic.TRIAL.service,)}
 
 
 @dataclass(frozen=True)
@@ -24,8 +28,16 @@ class Profile:
 
     def __post_init__(self):
         if (not re.fullmatch("[0-9a-f]{24}", self.run) or not re.fullmatch("[0-9a-f]{40}", self.revision)
-                or self.mode not in ("calibration", "campaign", "go-diagnostic")):
+                or self.mode not in MODE_SERVICES):
             raise ValueError("Unexpected AWS sustained run identity")
+
+    @property
+    def services(self):
+        return MODE_SERVICES[self.mode]
+
+    @property
+    def is_campaign(self):
+        return self.mode in ("campaign", "h2o-only")
 
     @property
     def scope(self):
@@ -45,6 +57,8 @@ class Profile:
                     revision=self.revision, vus=400, p99_ms=sustained.P99_LIMIT_MS)
 
     def verify_trial(self, directory, trial, *, linger=None, measured_exit=0):
+        if trial.service not in self.services:
+            raise ValueError("Receiver outside the selected AWS mode")
         meta = dict(line.split("=", 1) for line in (directory / "run-meta.txt").read_text().splitlines())
         expected = dict(workload="sustained", profile=self.identity["profile"], generator="external",
                         git_dirty="false", git_sha=self.revision, services=trial.service, repeats="1",
@@ -59,7 +73,7 @@ class Profile:
         if any(meta.get(k) != v for k, v in expected.items()):
             raise ValueError("Incorrect AWS sustained run metadata")
         check_calibration_transport(directory / "calibration")
-        if measured_exit != 0 and not (self.mode == "campaign" and measured_exit == 99):
+        if measured_exit != 0 and not (self.is_campaign and measured_exit == 99):
             raise ValueError("Unexpected remote trial exit")
         for suffix, code in (("warmup", 0), ("run-01-summary", measured_exit)):
             if (directory / f"{trial.service}-{suffix}.exit").read_text().strip() != str(code):
@@ -99,7 +113,9 @@ def check_calibration_transport(directory):
 
 
 def check_bindings(inspect, port):
-    if port not in ("8070", "8071", "8072", "8073", "8075", "8076", "8077"):
+    ports = ("8079",) if os.environ.get("BENCHMARK_AWS_H2O_ONLY") == "1" else (
+        "8070", "8071", "8072", "8073", "8075", "8076", "8077")
+    if port not in ports:
         raise ValueError("Unexpected receiver port")
     container, = json.loads(Path(inspect).read_text())
     bindings = container["NetworkSettings"]["Ports"]["8080/tcp"]
@@ -120,6 +136,8 @@ def run(profile, target, generator, output):
     base.update(BENCHMARK_AWS_SUSTAINED="1", BENCHMARK_TARGET_IP=target, BENCHMARK_K6_HOST=generator)
     if profile.mode == "go-diagnostic":
         base.update(BENCHMARK_AWS_GO_DIAGNOSTIC="1", BENCHMARK_WORKLOAD="go-kafka-trial")
+    elif profile.mode == "h2o-only":
+        base["BENCHMARK_AWS_H2O_ONLY"] = "1"
     subprocess.run([sys.executable, "k6/remote_sustained.py", "--check"], env=base, timeout=10, check=True)
     verify_checkout(profile)
     output.mkdir(mode=0o700)
@@ -148,7 +166,7 @@ def run(profile, target, generator, output):
         checks = [diagnostic.environment(base, output, linger, check=True) for linger in diagnostic.LINGER_VALUES]
         runner = diagnostic.run
     else:
-        checks = [sustained.trial_env(base, Trial(service), output, check=True) for service in SERVICES]
+        checks = [sustained.trial_env(base, Trial(service), output, check=True) for service in profile.services]
         runner = sustained.run_campaign
     for env in checks:
         subprocess.run(sustained.MATRIX, env=env, check=True, timeout=60)
@@ -157,7 +175,7 @@ def run(profile, target, generator, output):
     verify_checkout(profile)
     if code == 0:
         result["status"] = (json.loads((output / "campaign.json").read_text())["status"]
-                            if profile.mode == "campaign" else "COMPLETE")
+                            if profile.is_campaign else "COMPLETE")
         sustained.save(path, result)
     return code
 
@@ -167,7 +185,7 @@ def main():
         check_bindings(*sys.argv[2:])
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("calibration", "campaign", "go-diagnostic"))
+    parser.add_argument("mode", choices=MODE_SERVICES)
     parser.add_argument("run")
     parser.add_argument("revision")
     parser.add_argument("target")

@@ -280,9 +280,8 @@ validate_service_set() {
   local service
   for service in "${SERVICES[@]}"; do
     if [[ "$service" == c-h2o-receiver ]]; then
-      [[ "$BENCHMARK_WORKLOAD" == sustained-trial &&
-         -z "${BENCHMARK_AWS_SUSTAINED+x}${BENCHMARK_K6_HOST+x}${BENCHMARK_TARGET_IP+x}" ]] ||
-        fail_guardrail "C + H2O requires the local sustained trial"
+      [[ "$BENCHMARK_WORKLOAD" == sustained-trial ]] ||
+        fail_guardrail "C + H2O requires an isolated sustained trial"
     elif ! contains_service "$service" "${ALL_SERVICES[@]}"; then
       fail_guardrail "Unknown service in BENCHMARK_SERVICES: $service"
     fi
@@ -340,11 +339,16 @@ generator_bin=k6
 remote_generator=false
 remote_script=k6/remote.py
 aws_sustained=false
-if [[ -n "${BENCHMARK_AWS_SUSTAINED+x}${BENCHMARK_AWS_GO_DIAGNOSTIC+x}" ]]; then
+if [[ -n "${BENCHMARK_AWS_SUSTAINED+x}${BENCHMARK_AWS_GO_DIAGNOSTIC+x}${BENCHMARK_AWS_H2O_ONLY+x}" ]]; then
   [[ "$sustained_trial" == true && "${BENCHMARK_AWS_SUSTAINED:-}" == 1 &&
      -n "${BENCHMARK_K6_HOST:-}" && -n "${BENCHMARK_TARGET_IP:-}" ]] ||
     fail_guardrail "Use the separate AWS sustained launcher with two private hosts"
   aws_profile=aws-sustained
+  if [[ "${SERVICES[0]}" == c-h2o-receiver ]]; then
+    require_value BENCHMARK_AWS_H2O_ONLY "${BENCHMARK_AWS_H2O_ONLY:-}" 1 "the AWS C + H2O trial"
+  elif [[ -n "${BENCHMARK_AWS_H2O_ONLY+x}" ]]; then
+    fail_guardrail "The AWS C + H2O mode requires only c-h2o-receiver"
+  fi
   if [[ "$BENCHMARK_WORKLOAD" == go-kafka-trial ]]; then
     require_value BENCHMARK_AWS_GO_DIAGNOSTIC "${BENCHMARK_AWS_GO_DIAGNOSTIC:-}" 1 "the AWS Go diagnostic"
     aws_profile=aws-go-diagnostic

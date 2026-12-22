@@ -19,13 +19,14 @@ sys.path.insert(0, str(ROOT))
 from scripts import go_kafka_diagnostic as diagnostic, sustained
 from scripts.aws_sustained import Profile, check_calibration_transport
 from scripts.lib import aws_hosts
-from scripts.lib.sustained_plan import MINUTES, RATE, SERVICES, campaign, campaign_status
+from scripts.lib.sustained_plan import MINUTES, RATE, campaign, campaign_status
 
 HOSTS = aws_hosts.Hosts("RTBSustained", "sustained-")
 OUTPUT = Path.home() / ".local/state/rtb-ingress-benchmark/aws-sustained"
 # Leave time for sequential guest setup, evidence transfer and cleanup.
-LIMIT_MINUTES = {"calibration": 10, "campaign": 120, "go-diagnostic": 90}
-TARGET_PORTS = {"calibration": ("8074",), "campaign": ("8070-8077",), "go-diagnostic": ("8072", "8074")}
+LIMIT_MINUTES = {"calibration": 10, "campaign": 120, "go-diagnostic": 90, "h2o-only": 45}
+TARGET_PORTS = {"calibration": ("8074",), "campaign": ("8070-8077",),
+                "go-diagnostic": ("8072", "8074"), "h2o-only": ("8074", "8079")}
 
 
 def target_script(profile, target, generator):
@@ -43,7 +44,7 @@ timeout -k 180s {LIMIT_MINUTES[profile.mode]}m python3 -m scripts.aws_sustained 
 
 
 def verify_campaign(data, profile, root):
-    if data["services"] != list(SERVICES) or data.get("rate") != RATE or data.get("minutes") != MINUTES:
+    if data["services"] != list(profile.services) or data.get("rate") != RATE or data.get("minutes") != MINUTES:
         raise ValueError("Unexpected receiver set or schedule")
     rows = enumerate(data["observations"], 1)
 
@@ -65,8 +66,8 @@ def verify_campaign(data, profile, root):
             raise ValueError(f"Inconsistent trial evidence for {name}")
         return row["status"]
 
-    expected = campaign(replay)
-    status = campaign_status(expected)
+    expected = campaign(replay, services=profile.services)
+    status = campaign_status(expected, services=profile.services)
     if (next(rows, None) is not None or data["results"] != expected
             or status == "HOLD" or data["status"] != status):
         raise ValueError("Incomplete or inconsistent campaign")
@@ -102,13 +103,13 @@ def verify_diagnostic(data, profile, root):
         raise ValueError("Go diagnostic evidence differs from the reconstructed comparison")
 
 
-def copy_reports(archive, root):
+def copy_reports(archive, root, services):
     # Copy only bounded, regular inputs to the evaluator. Never extract links or
     # accept a directory supplied by campaign.json as a filesystem path.
     calibration = {"calibration/calibration-" + suffix for suffix in (
         "warmup.exit", "run-01-summary.exit", "run-01-summary.count", "run-01-summary.json")}
     reports = {"trial.json", "run-meta.txt", "runs.csv"} | calibration
-    for service in SERVICES:
+    for service in services:
         reports.update(f"{service}-{suffix}" for suffix in (
             "warmup.exit", "run-01-summary.exit", "run-01-summary.json", "run-01-matrix.exit",
             "run-01-receiver-start.json", "run-01-receiver-end.json",
@@ -143,9 +144,10 @@ def read_evidence(out, profile, status):
     with tempfile.TemporaryDirectory(dir=out) as temp:
         root = Path(temp)
         with tarfile.open(out / "evidence.tar.gz", "r|gz") as archive:
-            copy_reports(archive, root)
+            copy_reports(archive, root, profile.services)
         result = json.loads((root / "result.json").read_text())
-        expected = {"calibration": ("PASS",), "campaign": ("COMPLETE", "PARTIAL"), "go-diagnostic": ("COMPLETE",)}
+        expected = {"calibration": ("PASS",), "campaign": ("COMPLETE", "PARTIAL"),
+                    "h2o-only": ("COMPLETE", "PARTIAL"), "go-diagnostic": ("COMPLETE",)}
         if result["status"] not in expected[profile.mode] or any(result[k] != v for k, v in profile.identity.items()):
             raise ValueError("Mismatched AWS sustained result")
         check_calibration_transport(root / "calibration")
@@ -153,14 +155,15 @@ def read_evidence(out, profile, status):
             raise ValueError("Initial calibration did not qualify")
         report = root / "campaign.json"
         comparison = root / "comparison.json"
-        if report.exists() and profile.mode != "campaign" or comparison.exists() and profile.mode != "go-diagnostic":
+        if (report.exists() and not profile.is_campaign
+                or comparison.exists() and profile.mode != "go-diagnostic"):
             raise ValueError("Unexpected report for selected AWS mode")
         if profile.mode == "go-diagnostic":
             data = json.loads(comparison.read_text())
             verify_diagnostic(data, profile, root)
             comparison.rename(out / comparison.name)
             print(f"Go diagnostic complete. Comparison {data['comparison']['status']}. Review comparison.json.")
-        elif profile.mode == "campaign":
+        elif profile.is_campaign:
             data = json.loads(report.read_text())
             if any(data[k] != v for k, v in profile.identity.items()):
                 raise ValueError("Campaign belongs to a different run")
@@ -205,7 +208,7 @@ def benchmark(state, out, tmp):
     read_evidence(out, profile, status)
     if profile.mode == "calibration":
         print("Initial calibration passed. No receivers were run.")
-    elif profile.mode == "campaign":
+    elif profile.is_campaign:
         print("Campaign complete. Check individual PASS and FAIL outcomes in campaign.json.")
 
 
@@ -216,6 +219,8 @@ def main():
                       help="launch paid hosts for the initial counting responder check only")
     mode.add_argument("--run-campaign", dest="mode", action="store_const", const="campaign",
                       help="launch paid hosts for the seven-receiver sustained campaign")
+    mode.add_argument("--run-h2o-only", dest="mode", action="store_const", const="h2o-only",
+                      help="launch paid hosts for one C + H2O sustained trial")
     mode.add_argument("--run-go-diagnostic", dest="mode", action="store_const", const="go-diagnostic",
                       help="launch paid hosts for the Go-only Kafka linger comparison")
     mode.add_argument("--cleanup", metavar="RUN_ID", help="retry cleanup for this sustained run only")
@@ -224,6 +229,8 @@ def main():
         print("Offline preview · experimental AWS sustained · two m7i.2xlarge hosts in us-east-1\n"
               "400 fixed VUs, p99 <= 5 ms per minute, zero drops. All run options incur charges.\n"
               "--run-calibration   Counting responder only, 10s at 3,000/s then 60s at 3,750/s.\n"
+              f"--run-h2o-only      C + H2O only, {RATE:,}/s for {MINUTES} min. 3,750/s then 10,000/s calibration. "
+              f"Up to {LIMIT_MINUTES['h2o-only']} min plus setup.\n"
               "--run-go-diagnostic Go only, 12,500/s calibration, 4 x 3 min at 10,000/s. "
               "Linger 0/1/1/0 ms. Up to 90 min plus setup.\n"
               "--run-campaign      Quarkus JVM, Quarkus Native, Go, Rust, Python, Spring WebFlux and Node.js.\n"

@@ -388,7 +388,7 @@ The [local sustained campaign](../README.md#sustained-load-at-5-ms-p99) runs k6,
 
 Both campaigns use the [surge benchmark's](#traffic-surge-benchmark) unfiltered payload and Kafka settings, with 400 fixed k6 virtual users. Each receiver has 2 CPUs and 768 MiB. Kafka has 2 CPUs and 1 GiB. Confirm mode waits for the leader acknowledgement with one partition and one producer lane. The runner requests 0 ms linger and a 131,072-byte batch. Check each client's effective settings, particularly Go's 1 ns minimum and KafkaJS's lack of both controls. Keep the checkout unchanged throughout the campaign.
 
-The optional local `--h2o-only` trial applies these controls and the same scoring rules to C with one H2O event loop and one librdkafka producer. It uses `127.0.0.1:8079` and produces a separate report. A `COMPLETE` result there covers only C + H2O.
+The optional local `--h2o-only` and [AWS `--run-h2o-only`](AWS_SUSTAINED.md#run-c--h2o-only) trials apply these controls and scoring rules to C with one H2O event loop and one librdkafka producer. Both use port 8079. AWS also binds the receiver to the private target address for k6. Each produces a separate report covering C + H2O alone.
 
 **Schedule.** Run each receiver once in the order above. Schedule independent arrivals at **8,000 requests/s for three minutes** per receiver. The seven measured windows total 21 minutes. Calibration and warm-ups bring scheduled traffic to 31 minutes 30 seconds locally and 32 minutes 40 seconds on AWS. Allow additional time for setup, builds, conformance, drain and cleanup.
 
@@ -398,11 +398,11 @@ Start a fresh broker and receiver, check the actual image and runtime controls, 
 
 **Scoring.** Group requests by their start time in consecutive 60-second intervals. Include late completions in their original minute. Each minute must have p99 HTTP duration ≤ 5 ms, starts within 1% of schedule and activity within 600 ms of both ends. Require HTTP 200 for every request, zero dropped or unfinished iterations, reconciled admissions, Kafka completions and log offsets, successful drain and no container restarts. A single slow minute fails the trial even when the overall p99 passes.
 
-**Outcomes.** A qualified trial that meets the target earns `PASS`. A qualified miss earns `FAIL`. Both let the next receiver proceed. A `COMPLETE` campaign has seven scored outcomes, which can include failures. This comparison describes the observed load on each setup. One pass cannot establish capacity, failure order or repeatability.
+**Outcomes.** A qualified trial that meets the target earns `PASS`. A qualified miss earns `FAIL`. Both let the next receiver proceed. A `COMPLETE` campaign has a score for every scheduled receiver, including any failures. This comparison describes the observed load on each setup. One pass cannot establish capacity, failure order or repeatability.
 
 Dropped starts leave a trial unscored. The campaign can record `RECEIVER_HOLD` and continue to the next receiver's calibration even if a minute falls below 475,200 starts. Add up the shortfalls below that floor across all three minutes. The reported drops must cover that sum, and starts plus drops must be within 1% of the full schedule. Each minute must still meet the timing checks and stay at or below 484,800 starts.
 
-Continuation also requires a documented k6 threshold exit, HTTP 200 for every start and successful calibration, delivery, resource and cleanup checks. The drop count alone cannot identify the cause. If all seven trials finish and any receiver has `RECEIVER_HOLD`, the campaign reports `PARTIAL` and exits nonzero.
+Continuation also requires a documented k6 threshold exit, HTTP 200 for every start and successful calibration, delivery, resource and cleanup checks. The drop count alone cannot identify the cause. If all scheduled trials finish and any receiver has `RECEIVER_HOLD`, the campaign reports `PARTIAL` and exits nonzero.
 
 Shared or ambiguous failures stop the campaign with `HOLD`. Earlier outcomes are retained and later receivers are marked `NOT_RUN`. Examples include unreliable timing, failed calibration, missing evidence, unsettled delivery and unhealthy containers. The same applies if Kafka averages at least 1.8 CPUs, reaches 95% of its memory budget in a sample or reports throttling for at least 1% of the requested duration. Check the affected trial's `matrix.log` before retrying.
 

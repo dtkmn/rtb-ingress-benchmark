@@ -20,6 +20,7 @@ FIXED = dict(PREALLOCATED_VUS="400", MAX_VUS="400", TRAFFIC_RATES="", LMT_PERCEN
 TRIAL = dict(RATE="8000", DURATION="3m", SUSTAINED_MINUTES="3")
 CALIBRATION = dict(RATE="3750", DURATION="1m", SUSTAINED_MINUTES="1")
 GO_MODE = dict(BENCHMARK_WORKLOAD="go-kafka-trial", BENCHMARK_AWS_GO_DIAGNOSTIC="1")
+H2O_MODE = dict(BENCHMARK_AWS_H2O_ONLY="1")
 
 
 class TransportTests(unittest.TestCase):
@@ -56,6 +57,17 @@ class TransportTests(unittest.TestCase):
                                ("8070", TRIAL | {"RATE": "3000;false"}), ("8072", TRIAL | {"VUS": "100"}),
                                ("8073", TRIAL | {"TRAFFIC_RATES": "1,2,3"}), ("8073", TRIAL | {"MAX_VUS": "401"}),
                                ("8070", TRIAL | {"LMT_PERCENT": "1"}), ("8072", TRIAL | {"BLOCKED_IP_PERCENT": "1"})):
+            with self.subTest(port=port, settings=settings), self.assertRaises(ValueError):
+                self.invoke(port, settings)
+        self.ssh.assert_not_called()
+        self.assertFalse(self.status.exists())
+
+    def test_h2o_transport_is_separate_from_the_campaign_and_go_diagnostic(self):
+        for port, settings in (("8079", TRIAL), ("8070", H2O_MODE | TRIAL),
+                               ("8079", H2O_MODE | dict(TRIAL, RATE="10000")),
+                               ("8074", H2O_MODE | dict(CALIBRATION, RATE="12500")),
+                               ("--check", dict(BENCHMARK_AWS_H2O_ONLY="0")),
+                               ("--check", H2O_MODE | GO_MODE)):
             with self.subTest(port=port, settings=settings), self.assertRaises(ValueError):
                 self.invoke(port, settings)
         self.ssh.assert_not_called()
@@ -137,6 +149,12 @@ class GeneratorTests(unittest.TestCase):
                                       ("8072", dict(TRIAL, RATE="10000"), True),
                                       ("8073", dict(DURATION="10s", RATE="3000"), True),
                                       ("8075", TRIAL, True), ("8076", TRIAL, True), ("8077", TRIAL, True),
+                                      ("8079", H2O_MODE | TRIAL, True),
+                                      ("8079", H2O_MODE | dict(DURATION="10s", RATE="3000"), True),
+                                      ("8074", H2O_MODE | CALIBRATION, True),
+                                      ("8079", TRIAL, False), ("8072", H2O_MODE | TRIAL, False),
+                                      ("8079", H2O_MODE | dict(TRIAL, RATE="10000"), False),
+                                      ("8074", H2O_MODE | dict(CALIBRATION, RATE="12500"), False),
                                       ("8078", TRIAL, False), ("8074", TRIAL, False), ("8070", CALIBRATION, False),
                                       ("8070", TRIAL | {"BENCHMARK_AWS_SUSTAINED": "0"}, False),
                                       ("8070", TRIAL | {"BENCHMARK_TARGET_IP": "10.0.0.4"}, False),

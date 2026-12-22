@@ -188,9 +188,10 @@ elif name == 'docker':
                     and os.environ['BINDING_OVERRIDE'] != 'BENCHMARK_GO_KAFKA_DIAGNOSTICS'):
                 env.append('BENCHMARK_GO_KAFKA_DIAGNOSTICS=1')
             ports = {}
-            if service == 'go-receiver' and os.getenv('BENCHMARK_AWS_SUSTAINED') == '1':
+            receiver_ports = {'go-receiver': '8072', 'c-h2o-receiver': '8079'}
+            if service in receiver_ports and os.getenv('BENCHMARK_AWS_SUSTAINED') == '1':
                 ips = ('127.0.0.1', os.getenv('BINDING_PRIVATE_IP', os.environ['BENCHMARK_TARGET_IP']))
-                ports['8080/tcp'] = [dict(HostIp=ip, HostPort='8072') for ip in ips]
+                ports['8080/tcp'] = [dict(HostIp=ip, HostPort=receiver_ports[service]) for ip in ips]
             print(json.dumps([{'Id': 'c'*64, 'Image': actual, 'NetworkSettings': {'Ports': ports},
                                'Config': {'Env': env, 'Image': 'benchmark-local:stable-tag'}, 'State': {'Status': 'running'}}]))
     elif args[:1] == ['stats']:
@@ -445,8 +446,8 @@ require('node:module').syncBuiltinESMExports();
                 self.assertEqual((output / 'go-receiver-run-01-summary.exit').read_text().strip(), '99')
                 self.assertEqual((output / 'go-receiver-run-01-matrix.exit').exists(), workload == AWS_TRIAL)
 
-    def assert_aws_trial(self, workload, *, calibration_rate, compose_suffix=''):
-        result, calls, output, _ = self.run_matrix(strict=True, cached=False, workload=workload)
+    def assert_aws_trial(self, workload, *, calibration_rate, compose_suffix='', service='go-receiver', port=8072):
+        result, calls, output, _ = self.run_matrix(strict=True, cached=False, workload=workload, services=(service,))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual([e['kind'] for e in calls if e['kind'] in
                           ('gate', 'ssh', 'k6', 'sustained_calibration', 'runtime_guard', 'check_warmup', 'collate')],
@@ -455,17 +456,18 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual(next(e['compose_file'] for e in calls if e['kind'] == 'gate'), 'docker-compose.yml')
         self.assertIn(dict(kind='sustained_calibration', rate=calibration_rate), calls)
         override = output / 'private.yml'
-        self.assertEqual(override.read_text().splitlines(), ['services:', '  go-receiver:',
-                                                            '    ports: ["10.0.0.3:8072:8080"]'])
+        self.assertEqual(override.read_text().splitlines(), ['services:', f'  {service}:',
+                                                            f'    ports: ["10.0.0.3:{port}:8080"]'])
         up = [e for e in calls if e.get('args', [])[:2] == ['compose', 'up']]
-        self.assertEqual([e['args'][-1] for e in up], ['kafka', 'go-receiver'])
+        self.assertEqual([e['args'][-1] for e in up], ['kafka', service])
         compose = f'docker-compose.yml:{override}:docker-compose.benchmark.yml{compose_suffix}'
         self.assertEqual({e['compose_file'] for e in up}, {compose})
-        self.assertTrue(any(e['kind'] == 'curl' and 'http://localhost:8072/benchmark/state' in e['args'] for e in calls))
-        windows = [(8074, '10s', 3000), (8074, '1m', calibration_rate), (8072, '10s', 3000),
-                   (8072, '10s', 3000), (8072, workload['DURATION'], workload['RATE'])]
+        self.assertTrue(any(e['kind'] == 'curl' and f'http://localhost:{port}/benchmark/state' in e['args'] for e in calls))
+        windows = [(8074, '10s', 3000), (8074, '1m', calibration_rate), (port, '10s', 3000),
+                   (port, '10s', 3000), (port, workload['DURATION'], workload['RATE'])]
         for call, (port, duration, rate) in zip([e for e in calls if e['kind'] == 'ssh'], windows, strict=True):
             self.assertIn('ubuntu@10.0.0.2', call['args'])
+            self.assertEqual('BENCHMARK_AWS_H2O_ONLY=1' in call['script'], service == 'c-h2o-receiver')
             self.assertIn(f'BASE_URL=http://10.0.0.3:{port} DURATION={duration} RATE={rate} ', call['script'])
             self.assertIn('PREALLOCATED_VUS=400 MAX_VUS=400', call['script'])
             if duration.endswith('m'):
@@ -473,6 +475,11 @@ require('node:module').syncBuiltinESMExports();
             else:
                 self.assertNotIn('SUSTAINED_MINUTES=', call['script'])
         return output
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for offline calibration')
+    def test_aws_h2o_only_uses_the_sustained_schedule_on_its_own_port(self):
+        self.assert_aws_trial(dict(AWS_TRIAL, BENCHMARK_AWS_H2O_ONLY='1'), calibration_rate='10000',
+                              service='c-h2o-receiver', port=8079)
 
     @unittest.skipUnless(shutil.which('node'), 'requires Node.js for offline calibration')
     def test_aws_go_only_enables_the_observer_after_conformance_and_calibration(self):
@@ -529,7 +536,10 @@ require('node:module').syncBuiltinESMExports();
         surge = dict(BENCHMARK_WORKLOAD='level4', WARMUP_DURATION='10s', BENCHMARK_AWS_SUSTAINED='1',
                      BENCHMARK_K6_HOST='10.0.0.2', BENCHMARK_TARGET_IP='10.0.0.3')
         for workload in (local, surge, dict(AWS_TRIAL, BENCHMARK_TARGET_IP=''),
-                         dict(AWS_TRIAL, BENCHMARK_SERVICES='c-h2o-receiver')):
+                         dict(AWS_TRIAL, BENCHMARK_SERVICES='c-h2o-receiver'),
+                         dict(AWS_TRIAL, BENCHMARK_AWS_H2O_ONLY='1'),
+                         dict(AWS_GO, BENCHMARK_AWS_H2O_ONLY='1'),
+                         dict(SUSTAINED_TRIAL, BENCHMARK_SERVICES='c-h2o-receiver', BENCHMARK_AWS_H2O_ONLY='1')):
             with self.subTest(workload=workload):
                 result, calls, _, _ = self.run_matrix(strict=True, workload=workload)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)

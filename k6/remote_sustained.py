@@ -16,9 +16,10 @@ else:
 def endpoints():
     if os.environ.get("BENCHMARK_AWS_SUSTAINED") != "1" or "BENCHMARK_K6_BIN" in os.environ:
         raise ValueError("Set BENCHMARK_AWS_SUSTAINED=1 and leave BENCHMARK_K6_BIN unset")
-    mode = (os.environ.get("BENCHMARK_WORKLOAD"), os.environ.get("BENCHMARK_AWS_GO_DIAGNOSTIC"))
-    if mode not in (("sustained-trial", None), ("go-kafka-trial", "1")):
-        raise ValueError("Expected either the sustained trial or the explicit Go diagnostic")
+    mode = (os.environ.get("BENCHMARK_WORKLOAD"), os.environ.get("BENCHMARK_AWS_GO_DIAGNOSTIC"),
+            os.environ.get("BENCHMARK_AWS_H2O_ONLY"))
+    if mode not in (("sustained-trial", None, None), ("sustained-trial", None, "1"), ("go-kafka-trial", "1", None)):
+        raise ValueError("Expected a sustained campaign, C + H2O only, or the Go diagnostic")
     host = private_ip("BENCHMARK_K6_HOST")
     target = private_ip("BENCHMARK_TARGET_IP")
     if host == target:
@@ -29,7 +30,8 @@ def endpoints():
 def window(port):
     fixed = {"PREALLOCATED_VUS": "400", "MAX_VUS": "400", "LMT_PERCENT": "0",
              "BLOCKED_IP_PERCENT": "0", "TRAFFIC_RATES": ""}
-    if (not re.fullmatch("807[0-7]", port) or os.environ.get("VUS")
+    ports = "807[49]" if os.environ.get("BENCHMARK_AWS_H2O_ONLY") == "1" else "807[0-7]"
+    if (not re.fullmatch(ports, port) or os.environ.get("VUS")
             or any(os.environ.get(key) != value for key, value in fixed.items())):
         raise ValueError("Expected a sustained receiver or calibration port and fixed traffic controls")
     duration, rate = os.environ["DURATION"], os.environ["RATE"]
@@ -64,6 +66,7 @@ def main():
     # Only validated private addresses, numeric controls and the local script
     # digest cross SSH. Keep progress on stderr and the summary alone on stdout.
     digest = hashlib.sha256(Path(__file__).with_name("load-test.js").read_bytes()).hexdigest()
+    h2o = "BENCHMARK_AWS_H2O_ONLY=1" if os.environ.get("BENCHMARK_AWS_H2O_ONLY") == "1" else ""
     script = f"""set -eu
 cd /home/ubuntu/rtb
 echo '{digest}  k6/load-test.js' | sha256sum --check --status
@@ -72,7 +75,7 @@ trap 'rm -rf -- "$work"' EXIT
 status=0
 timeout -k 5s {seconds + 60}s env -i HOME="$work" PATH=/usr/local/bin:/usr/bin:/bin K6_NO_USAGE_REPORT=true \
   BASE_URL=http://{target}:{port} DURATION={duration} RATE={rate} TRAFFIC_RATES= {minute_setting} \
-  BENCHMARK_AWS_SUSTAINED=1 BENCHMARK_TARGET_IP={target} \
+  BENCHMARK_AWS_SUSTAINED=1 BENCHMARK_TARGET_IP={target} {h2o} \
   PREALLOCATED_VUS=400 MAX_VUS=400 LMT_PERCENT=0 BLOCKED_IP_PERCENT=0 \
   /usr/local/bin/k6 run --address '' --summary-export "$work/summary.json" k6/load-test.js </dev/null >&2 || status=$?
 if [ -s "$work/summary.json" ]; then cat "$work/summary.json"; fi

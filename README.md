@@ -424,7 +424,7 @@ This trial schedules 4 minutes 30 seconds of traffic including calibration and w
 
 ### Experimental sustained load on AWS
 
-The [two-host sustained benchmark](docs/AWS_SUSTAINED.md) has its own launcher, private results and cleanup command. Preview it offline with `python3 scripts/run-aws-sustained.py`. Calibration and the full campaign require separate, explicit choices. Both incur charges. The [AWS traffic surge benchmark](docs/AWS_LEVEL4.md) retains its own command and schedule.
+The [two-host sustained benchmark](docs/AWS_SUSTAINED.md) has its own launcher, private results and cleanup command. Preview it offline with `python3 scripts/run-aws-sustained.py`. The [C + H2O only trial](docs/AWS_SUSTAINED.md#run-c--h2o-only) runs separately from the seven-receiver campaign. All launch options incur charges. The [AWS traffic surge benchmark](docs/AWS_LEVEL4.md) retains its own command and schedule.
 
 ### Variable traffic and recovery
 
