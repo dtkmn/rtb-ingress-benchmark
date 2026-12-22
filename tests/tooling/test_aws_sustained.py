@@ -149,22 +149,24 @@ class AwsSustainedTests(unittest.TestCase):
             status = "RECEIVER_HOLD" if dropped else "FAIL" if service == SERVICES[0] else "PASS"
             directory = self.root / variant / name
             directory.mkdir()
-            measured = summary(trial.rate, trial.minutes)
-            if status == "FAIL":
+            # Exercise a large shortfall and a latency miss together through archive replay.
+            measured = summary(trial.rate, trial.minutes, starts=[300000] * trial.minutes if dropped else None)
+            if status == "FAIL" or dropped:
                 measured["metrics"]["http_req_duration{minute:1_8000}"]["p(99)"] = 6
             meta = (f"workload=sustained\nprofile=aws-sustained\ngenerator=external\ngit_dirty=false\n"
                     f"git_sha={REVISION}\nservices={service}\nrepeats=1\nrate=8000\nduration={trial.minutes}m\n"
                     "benchmark_preset=strict-1\ndelivery_mode=confirm\npreallocated_vus=400\nmax_vus=400\np99_ms=5\n")
-            row = dict(service=service, run=1, http_reqs_count=trial.rate * trial.minutes * 60)
+            started = measured["metrics"]["traffic_starts"]["count"]
+            row = dict(service=service, run=1, http_reqs_count=started)
             files = {"calibration/calibration-run-01-summary.json": summary(10000, 1),
                      "calibration/calibration-run-01-summary.count": 600000,
                      "calibration/calibration-warmup.exit": 0, "calibration/calibration-run-01-summary.exit": 0}
             files.update({"run-meta.txt": meta, f"{service}-run-01-summary.json": measured,
                           f"{service}-warmup.exit": 0, f"{service}-run-01-summary.exit": 0})
             if dropped:
-                measured["metrics"]["dropped_iterations"]["count"] = 1
-                row.update(accepted_responses=row["http_reqs_count"], admitted=row["http_reqs_count"],
-                           client_succeeded=row["http_reqs_count"], dropped_iterations=1)
+                drops = trial.rate * trial.minutes * 60 - started
+                measured["metrics"]["dropped_iterations"]["count"] = drops
+                row.update(accepted_responses=started, admitted=started, client_succeeded=started, dropped_iterations=drops)
                 files[f"{service}-run-01-summary.exit"] = 99
                 files[f"{service}-run-01-matrix.exit"] = 99
             for component in ("kafka", "receiver"):

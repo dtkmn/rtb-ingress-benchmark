@@ -66,17 +66,19 @@ def assess(summary: dict, rate: int, minutes: int) -> dict:
         dropped = _count(metrics, "dropped_iterations")
         if any(_count(metrics, "vus_max", field) != 400 for field in ("value", "min", "max")):
             holds.append("expected a fixed pool of 400 VUs")
+        per_minute = rate * 60
+        tolerance = per_minute // 100
         for minute in range(1, minutes + 1):
             row = _minute(metrics, minute, rate)
             rows.append(row)
-            # Both the volume and the start times must cover this minute.
+            # Distinct starts must cover both ends. Drops cannot explain excess starts.
             # Millisecond clock resolution can place a final start on the endpoint.
             start = (minute - 1) * 60000
             end = minute * 60000
-            if (abs(row["started"] - rate * 60) * 100 > rate * 60
+            if (not 2 <= row["started"] <= per_minute + tolerance
                     or not start <= row["first_start_ms"] <= start + 600
                     or not end - 600 <= row["last_start_ms"] <= (end + 1 if minute == minutes else end - 1)):
-                holds.append(f"minute {minute} missed the 1% load or timing tolerance")
+                holds.append(f"minute {minute} has invalid start count or timing")
             if row["unfinished"]:
                 holds.append(f"minute {minute} has unfinished requests")
             if row["http_204"] or row["http_503"] or row["other_errors"]:
@@ -84,6 +86,11 @@ def assess(summary: dict, rate: int, minutes: int) -> dict:
             if row["p99_ms"] > P99_LIMIT_MS:
                 failures.append(f"minute {minute} p99 exceeded {P99_LIMIT_MS:g} ms")
 
+        # k6 reports drops for the whole trial. Count each drop at most once
+        # against the starts missing below each minute's 1% tolerance.
+        shortfall = sum(max(0, per_minute - tolerance - row["started"]) for row in rows)
+        if shortfall > dropped:
+            holds.append(f"minute shortfalls exceed reported drops by {shortfall - dropped} starts")
         started = sum(row["started"] for row in rows)
         accepted = sum(row["http_200"] for row in rows)
         filtered = sum(row["http_204"] for row in rows)
@@ -109,7 +116,7 @@ def assess(summary: dict, rate: int, minutes: int) -> dict:
         # Drops never qualify for scoring. Distinguish a cleanly accounted
         # window from a timing, control, HTTP or counter failure without
         # parsing reason strings. A latency miss may accompany the drops.
-        planned = rate * minutes * 60
+        planned = per_minute * minutes
         drops_only = (bool(dropped) and not holds and accepted == started and failed == 0
                       and abs(started + dropped - planned) * 100 <= planned)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:

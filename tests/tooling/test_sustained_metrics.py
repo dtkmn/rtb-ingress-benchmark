@@ -12,12 +12,13 @@ from scripts.lib.sustained_metrics import assess
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def summary(rate=8000, minutes=3):
-    count = rate * 60
-    total = count * minutes
+def summary(rate=8000, minutes=3, *, starts=None):
+    if starts is None:
+        starts = [rate * 60] * minutes
+    total = sum(starts)
     metrics = {
         "traffic_starts": {"count": total}, "iterations": {"count": total},
-        "http_reqs": {"count": total, "rate": rate}, "dropped_iterations": {"count": 0},
+        "http_reqs": {"count": total, "rate": total / (minutes * 60)}, "dropped_iterations": {"count": 0},
         "vus_max": {"value": 400, "min": 400, "max": 400}, "accepted_responses": {"count": total},
         "filtered_responses": {"count": 0}, "http_503": {"count": 0},
         "traffic_start_ms": {"min": 4, "max": minutes * 60000 - 1},
@@ -25,7 +26,7 @@ def summary(rate=8000, minutes=3):
         "checks": {"passes": total, "fails": 0, "value": 1},
         "http_req_failed": {"passes": 0, "fails": total, "value": 0},
     }
-    for minute in range(1, minutes + 1):
+    for minute, count in enumerate(starts, 1):
         tag = f"{{minute:{minute}_{rate}}}"
         metrics["traffic_starts" + tag] = {"count": count}
         metrics["traffic_start_ms" + tag] = {"min": (minute - 1) * 60000 + 4, "max": minute * 60000 - 1}
@@ -72,13 +73,24 @@ class SustainedMetricTests(unittest.TestCase):
 
     def test_minute_volume_cannot_be_compensated_in_a_later_minute(self):
         for delta, expected in ((4800, "PASS"), (4801, "HOLD")):
-            data = summary()
-            for i, change in enumerate((-delta, delta), 1):
-                tag = f"{{minute:{i}_8000}}"
-                for metric in ("traffic_starts", "accepted_responses"):
-                    data["metrics"][metric + tag]["count"] += change
-                data["metrics"]["valid_responses" + tag]["passes"] += change
+            data = summary(starts=(480000 - delta, 480000 + delta, 480000))
             self.assertEqual(assess(data, 8000, 3)["status"], expected)
+
+    def test_drops_can_cover_each_missing_start_only_once(self):
+        # Each 470,000-start minute needs 5,200 drops to reach the 475,200 floor.
+        for starts, drops, isolated in (
+                ((470000, 480000, 480000), 0, False),
+                ((470000, 470000, 480000), 10400, True),
+                ((470000, 470000, 480000), 10399, False),
+                ((470000, 470000, 480000), 34401, False),  # Above 101% of the full schedule.
+                ((470000, 484801, 480000), 10000, False),
+                ((1, 480000, 480000), 479999, False)):
+            with self.subTest(starts=starts, drops=drops):
+                data = summary(starts=starts)
+                data["metrics"]["dropped_iterations"]["count"] = drops
+                result = assess(data, 8000, 3)
+                self.assertEqual(result["status"], "HOLD")
+                self.assertEqual(result["drops_only"], isolated, result["reasons"])
 
     def test_unfiltered_200_only_and_unfinished_request(self):
         for status, field in [(204, "http_204"), (503, "http_503"), (500, "other_errors"), (None, "unfinished")]:

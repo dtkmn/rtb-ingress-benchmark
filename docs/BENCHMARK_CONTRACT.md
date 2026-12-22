@@ -397,7 +397,9 @@ Start a fresh broker and receiver, check the actual image and runtime controls, 
 
 **Outcomes.** A qualified trial that meets the target earns `PASS`. A qualified miss earns `FAIL`. Both let the next receiver proceed. A `COMPLETE` campaign has seven scored outcomes, which can include failures. This comparison describes the observed load on each setup. One pass cannot establish capacity, failure order or repeatability.
 
-Dropped starts leave a trial unscored. The campaign records `RECEIVER_HOLD` and continues only when the measured k6 threshold exit is documented, every started request succeeded, and the schedule, calibration, delivery, resource and cleanup checks passed. This does not identify the cause of the drops. Finishing with any such hold yields `PARTIAL` and a nonzero exit.
+Dropped starts leave a trial unscored. The campaign can record `RECEIVER_HOLD` and continue to the next receiver's calibration even if a minute falls below 475,200 starts. Add up the shortfalls below that floor across all three minutes. The reported drops must cover that sum, and starts plus drops must be within 1% of the full schedule. Each minute must still meet the timing checks and stay at or below 484,800 starts.
+
+Continuation also requires a documented k6 threshold exit, HTTP 200 for every start and successful calibration, delivery, resource and cleanup checks. The drop count alone cannot identify the cause. If all seven trials finish and any receiver has `RECEIVER_HOLD`, the campaign reports `PARTIAL` and exits nonzero.
 
 Shared or ambiguous failures stop the campaign with `HOLD`. Earlier outcomes are retained and later receivers are marked `NOT_RUN`. Examples include unreliable timing, failed calibration, missing evidence, unsettled delivery and unhealthy containers. The same applies if Kafka averages at least 1.8 CPUs, reaches 95% of its memory budget in a sample or reports throttling for at least 1% of the requested duration. Check the affected trial's `matrix.log` before retrying.
 
