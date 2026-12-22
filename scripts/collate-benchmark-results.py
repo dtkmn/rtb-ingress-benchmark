@@ -573,7 +573,7 @@ def service_run_rows(results_dir: Path, meta: dict[str, str] | None = None) -> l
     matrix = meta if "services" in meta or "repeats" in meta else None
     components = ("receiver",) if kafka_enabled_label(meta) == "false" else ("receiver", "kafka")
     counters = meta.get("cpu_method") == "counter-through-settlement"
-    sustained = meta.get("workload") == "sustained"
+    sustained = meta.get("workload") in ("sustained", "go-kafka")
     controlled = sustained or meta.get("workload") == "level4"
     if controlled and (not counters or meta.get("delivery_mode") != "confirm"):
         raise ValueError("Controlled workloads require confirm mode and CPU counters through settlement")
@@ -1142,7 +1142,7 @@ def main() -> int:
     except DATA_ERRORS as error:
         print(f"Cannot validate benchmark results in {results_dir}: {error}", file=sys.stderr)
         return 1
-    if "traffic_rates" in meta or meta.get("workload") == "sustained":
+    if "traffic_rates" in meta or meta.get("workload") in ("sustained", "go-kafka"):
         # Offered traffic fixes the rate. Do not create a capacity leaderboard or site snapshot.
         write_csv(results_dir / "runs.csv", rows)
         return 0

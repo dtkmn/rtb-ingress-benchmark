@@ -140,6 +140,10 @@ def validate(service, snapshots, inspect, cpus, memory, fairness_profile, cpuset
             require(snapshot.get('delivery_mode') == mode, f'{label}: delivery mode differs from container')
             telemetry = snapshot['telemetry']
             require(telemetry.get('profile') == profile, f'{label}: telemetry profile differs from container')
+            if service == 'go-receiver':
+                diagnostics = env.get('BENCHMARK_GO_KAFKA_DIAGNOSTICS') == '1'
+                require(telemetry.get('kafka_diagnostics', False) is diagnostics,
+                        f'{label}: Go Kafka diagnostics differ from container')
             for field in OPTIONAL_WORK:
                 require(telemetry.get(field) is False, f'{label}: optional {field} is enabled or unproved')
             require(bool(telemetry.get('evidence')), f'{label}: telemetry evidence is absent')

@@ -51,6 +51,17 @@ var producerConfig = ProducerConfig{
 func InitKafkaProducer(kafkaURL string) error {
 	producerConfig = LoadProducerConfigFromEnv()
 	limits := LoadLimits()
+	diagnostics := os.Getenv("BENCHMARK_GO_KAFKA_DIAGNOSTICS")
+	switch diagnostics {
+	case "", "0":
+	case "1":
+		if producerConfig.DeliveryMode != DeliveryModeConfirm || producerConfig.RequiredAcks != kgo.RequireOne ||
+			producerConfig.Retries != 0 || os.Getenv("BENCHMARK_CONFORMANCE") == "1" {
+			return errors.New("BENCHMARK_GO_KAFKA_DIAGNOSTICS requires confirm, acks=1, zero retries and conformance disabled")
+		}
+	default:
+		return errors.New("BENCHMARK_GO_KAFKA_DIAGNOSTICS must be 0 or 1")
+	}
 	if producerConfig.DeliveryMode == DeliveryModeConfirm && producerConfig.RequiredAcks == kgo.RequireNone {
 		return errors.New("confirm with acknowledgements=0 is unsupported")
 	}
@@ -115,7 +126,12 @@ func InitKafkaProducer(kafkaURL string) error {
 		WriteTimeout: time.Duration(producerConfig.RequestTimeoutMs) * time.Millisecond,
 	}
 	KafkaWriter = writer
-	pipeline := NewPipeline(producerConfig.DeliveryMode, limits, &kafkaDispatcher{writer: writer, cancel: cancel, transport: transport, closed: make(chan struct{})})
+	dispatcher := &kafkaDispatcher{writer: writer, cancel: cancel, transport: transport, closed: make(chan struct{})}
+	pipeline := NewPipeline(producerConfig.DeliveryMode, limits, dispatcher)
+	if diagnostics == "1" {
+		pipeline.diagnostics = instrumentWriter(writer, producerConfig.Topic)
+		dispatcher.writer = pipeline.diagnostics
+	}
 	pipeline.state.SDKBatchMaxRecords = writer.BatchSize
 	setPipeline(pipeline)
 	return nil

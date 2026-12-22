@@ -182,6 +182,9 @@ elif name == 'docker':
             env = [key + '=' + os.environ[key] for key in ('BENCHMARK_DELIVERY_MODE', 'BENCHMARK_KAFKA_ACKS',
                                                           'BENCHMARK_KAFKA_LINGER_MS', 'BENCHMARK_KAFKA_BATCH_BYTES')
                    if key != os.environ['BINDING_OVERRIDE']]
+            if ('go-kafka-diagnostic.yml' in os.getenv('COMPOSE_FILE', '') and service == 'go-receiver'
+                    and os.environ['BINDING_OVERRIDE'] != 'BENCHMARK_GO_KAFKA_DIAGNOSTICS'):
+                env.append('BENCHMARK_GO_KAFKA_DIAGNOSTICS=1')
             ports = {}
             if service == 'go-receiver' and os.getenv('BENCHMARK_AWS_SUSTAINED') == '1':
                 ips = ('127.0.0.1', os.getenv('BINDING_PRIVATE_IP', os.environ['BENCHMARK_TARGET_IP']))
@@ -263,7 +266,7 @@ else:
             if workload.get('BENCHMARK_AWS_SUSTAINED'):
                 # Exercise the checked-out binding validator against the fake Docker inspection.
                 env.update(PYTHONPATH=str(MATRIX.parents[1]), PYTHONDONTWRITEBYTECODE='1')
-            if workload.get('BENCHMARK_WORKLOAD') in ('level4', 'sustained-trial'):
+            if workload.get('BENCHMARK_WORKLOAD') in ('level4', 'sustained-trial', 'go-kafka-trial'):
                 # Calibration and every window must use the selected binary, even with a different k6 on PATH.
                 pinned = root / 'selected bin' / 'k6'
                 pinned.parent.mkdir()
@@ -363,6 +366,30 @@ require('node:module').syncBuiltinESMExports();
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(message, result.stderr)
                     self.assertNotIn('Unexpected calibration startup', result.stderr)
+
+    def test_go_kafka_linger_is_local_and_measured_only_after_the_gate(self):
+        workload = dict(BENCHMARK_WORKLOAD='go-kafka-trial', WARMUP_DURATION='10s', RATE='10000',
+                        DURATION='3m', COMPOSE_PROJECT_NAME='rtb-sustained-' + 'b' * 24,
+                        BENCHMARK_KAFKA_LINGER_MS='1')
+        result, calls, output, _ = self.run_matrix(strict=True, workload=workload)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(dict(kind='sustained_calibration', rate='12500'), calls)
+        gate, = (e for e in calls if e['kind'] == 'gate')
+        self.assertNotIn('go-kafka-diagnostic', gate['compose_file'] or '')
+        self.assertIn('workload=go-kafka', (output / 'run-meta.txt').read_text())
+        self.assertEqual([e['traffic'] for e in calls if e['kind'] == 'k6'][-1],
+                         ['', '10000', '3m', '400', '400'])
+        result, calls, _, _ = self.run_matrix(strict=True, workload=workload,
+                                               override='BENCHMARK_GO_KAFKA_DIAGNOSTICS')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(e['kind'] == 'k6' for e in calls))
+        for override in (dict(MAX_VUS='401'), dict(BENCHMARK_KAFKA_LINGER_MS='2'),
+                         dict(BENCHMARK_WORKLOAD='sustained-trial'), dict(BENCHMARK_AWS_SUSTAINED='1'),
+                         dict(BENCHMARK_TARGET_IP='10.0.0.3', BENCHMARK_K6_HOST='10.0.0.2')):
+            with self.subTest(override=override):
+                result, calls, _, _ = self.run_matrix(strict=True, workload=workload | override)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(e['kind'] in ('k6', 'ssh', 'gate') for e in calls))
 
     def test_sustained_trial_qualifies_load_and_warmup_before_measurement(self):
         workload = dict(BENCHMARK_WORKLOAD='sustained-trial', WARMUP_DURATION='10s', RATE='5062',

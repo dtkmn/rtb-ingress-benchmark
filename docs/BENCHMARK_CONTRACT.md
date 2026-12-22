@@ -398,6 +398,14 @@ Each trial checks k6 against a counting responder for one minute at 125% of the 
 
 **Reading the output.** By default, each local campaign gets a new private directory under `~/.local/state/rtb-ingress-benchmark`. Set `OUT_DIR` to another parent outside the checkout if needed. `campaign.json` records the order and observed bounds. Per-trial `runs.csv` and `trial.json` use CPU counters through settlement and report receiver and Kafka memory separately. The first, last, average and highest Docker samples describe the measured window through settlement. Short spikes can escape sampling. These values cover the whole container and cannot identify JVM heap usage or GC pauses. The runner does not add results to the published dashboard.
 
+### Local Go producer diagnostics
+
+Use `python3 -m scripts.go_kafka_diagnostic --check` to validate the two configurations without starting traffic. On a quiet local host, use `python3 -m scripts.go_kafka_diagnostic --run` to compare Kafka confirmation at 10,000 requests/s. The four three-minute trials request 0, 1, 1 and 0 ms linger in that order. Go maps zero to 1 ns. Both settings keep the 100-record cap, 128 KiB batch limit, 400 fixed VUs and 5 ms HTTP p99 requirement in every minute. Each trial uses the sustained calibration, warm-up and delivery checks.
+
+Open the printed `comparison.json` to compare each pair. Positive throughput differences favour 1 ms. Negative p99 differences mean lower latency with 1 ms. A failed minute stays visible even if the second trial passes. A `HOLD` stops the sequence and withholds paired differences.
+
+The `producer` measurements exclude warm-up. `batch_records.histogram[n]` counts acknowledged batches containing exactly `n` records. `queue_us` measures each record from entry into the writer until its produce request starts, including metadata lookup, batching and scheduling. `ack_us` measures each batch's transport round trip through the broker response. Timing p99 values are histogram upper bounds. A null bound means the percentile exceeded the last bucket. These instrumented trials measure the effect of linger at one offered rate and cannot establish maximum throughput.
+
 ## Execution Rules
 
 - Compare only one benchmark mode at a time.

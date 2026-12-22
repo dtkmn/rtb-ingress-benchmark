@@ -330,6 +330,14 @@ class RuntimeEvidenceTests(unittest.TestCase):
                                                          current_request_thread_virtual=False)
         self.rejects(snapshots, container, 'actual virtual executor', service='spring-virtual-receiver')
 
+    def test_go_diagnostics_must_match_the_running_process(self):
+        snapshots, container = proof()
+        snapshots[0]['telemetry']['kafka_diagnostics'] = True
+        self.rejects(snapshots, container, 'Go Kafka diagnostics')
+        del snapshots[0]['telemetry']['kafka_diagnostics']
+        container[0]['Config']['Env'].append('BENCHMARK_GO_KAFKA_DIAGNOSTICS=1')
+        self.rejects(snapshots, container, 'Go Kafka diagnostics')
+
     def test_http_only_cannot_claim_stale_applied_settings(self):
         snapshots, container = proof(mode='http-only')
         snapshots[0]['producer']['controls']['acks']['applied'] = 1
