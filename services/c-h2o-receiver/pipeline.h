@@ -8,8 +8,9 @@ enum delivery { HTTP_ONLY, ENQUEUE, CONFIRM };
 extern enum delivery mode;
 extern const char *conformance_token;
 
-/* All state and delivery callbacks run on the H2O event loop. */
-int pipeline_init(void);
+/* All state and delivery callbacks run on the H2O event loop.
+ * The loop owns wake_fd (if set) and closes it after producer teardown. */
+int pipeline_init(int *wake_fd);
 void pipeline_poll(void);
 void pipeline_begin_drain(void);
 bool pipeline_drained(void);

@@ -241,6 +241,17 @@ static void on_accept(h2o_socket_t *listener, const char *error)
     }
 }
 
+static void on_kafka_ready(h2o_socket_t *sock, const char *error)
+{
+    if (error) {
+        fprintf(stderr, "Kafka wake-up failed: %s\n", error);
+        h2o_socket_read_stop(sock);
+        return;
+    }
+    /* Consume the signal only. The loop calls pipeline_poll after dispatch. */
+    h2o_buffer_consume(&sock->input, sock->input->size);
+}
+
 static int healthcheck(void)
 {
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(PORT),
@@ -270,7 +281,8 @@ int main(int argc, char **argv)
         return healthcheck();
     signal(SIGTERM, request_stop);
     signal(SIGINT, request_stop);
-    if (argc != 1 || pipeline_init() != 0)
+    int wake_fd;
+    if (argc != 1 || pipeline_init(&wake_fd) != 0)
         return 1;
 
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(PORT)};
@@ -295,6 +307,11 @@ int main(int argc, char **argv)
     accept_ctx.hosts = config.hosts;
     h2o_socket_t *listener = h2o_evloop_socket_create(ctx.loop, fd, H2O_SOCKET_FLAG_DONT_READ);
     h2o_socket_read_start(listener, on_accept);
+    h2o_socket_t *wakeup = NULL;
+    if (wake_fd >= 0) {
+        wakeup = h2o_evloop_socket_create(ctx.loop, wake_fd, 0);
+        h2o_socket_read_start(wakeup, on_kafka_ready);
+    }
 
     int result = 0;
     do {
@@ -315,6 +332,8 @@ int main(int argc, char **argv)
             drain_request = NULL;
         }
     } while (listener || !pipeline_drained());
+    if (wakeup)
+        h2o_socket_close(wakeup);
     h2o_evloop_run(ctx.loop, 0);
     pipeline_stop();
     return result;

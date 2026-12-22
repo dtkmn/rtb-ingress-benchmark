@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -301,7 +302,8 @@ static bool set_config(rd_kafka_conf_t *config, const char *key, const char *val
     return false;
 }
 
-int pipeline_init(void) {
+int pipeline_init(int *wake_fd) {
+    *wake_fd = -1;
     delivery = env("BENCHMARK_DELIVERY_MODE", "confirm");
     if (!strcmp(delivery, "http-only")) mode = HTTP_ONLY;
     else if (!strcmp(delivery, "enqueue")) mode = ENQUEUE;
@@ -353,10 +355,24 @@ int pipeline_init(void) {
         snprintf(raw, sizeof raw, "%ld", c->value);
         if (!set_config(config, c->property, raw)) goto fail;
     }
+    *wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (*wake_fd < 0) {
+        perror("Kafka eventfd");
+        goto fail;
+    }
     char error[256];
     producer = rd_kafka_new(RD_KAFKA_PRODUCER, config, error, sizeof error);
-    if (producer) return 0;
-    fprintf(stderr, "Could not construct librdkafka producer\n");
+    if (!producer) {
+        fprintf(stderr, "Could not construct librdkafka producer\n");
+        close(*wake_fd);
+        goto fail;
+    }
+    /* Signal an empty-to-nonempty transition on the queue served by rd_kafka_poll. */
+    rd_kafka_queue_t *queue = rd_kafka_queue_get_main(producer);
+    const uint64_t one = 1;
+    rd_kafka_queue_io_event_enable(queue, *wake_fd, &one, sizeof(one));
+    rd_kafka_queue_destroy(queue);
+    return 0;
 fail:
     rd_kafka_conf_destroy(config);
     return -1;
