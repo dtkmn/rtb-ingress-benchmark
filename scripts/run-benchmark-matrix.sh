@@ -279,7 +279,11 @@ validate_service_set() {
 
   local service
   for service in "${SERVICES[@]}"; do
-    if ! contains_service "$service" "${ALL_SERVICES[@]}"; then
+    if [[ "$service" == c-h2o-receiver ]]; then
+      [[ "$BENCHMARK_WORKLOAD" == sustained-trial &&
+         -z "${BENCHMARK_AWS_SUSTAINED+x}${BENCHMARK_K6_HOST+x}${BENCHMARK_TARGET_IP+x}" ]] ||
+        fail_guardrail "C + H2O requires the local sustained trial"
+    elif ! contains_service "$service" "${ALL_SERVICES[@]}"; then
       fail_guardrail "Unknown service in BENCHMARK_SERVICES: $service"
     fi
 
@@ -597,6 +601,7 @@ service_url() {
     quarkus-receiver-native) echo "http://localhost:8071" ;;
     go-receiver) echo "http://localhost:8072" ;;
     rust-receiver) echo "http://localhost:8073" ;;
+    c-h2o-receiver) echo "http://localhost:8079" ;;
     python-receiver) echo "http://localhost:8075" ;;
     spring-receiver) echo "http://localhost:8076" ;;
     spring-virtual-receiver) echo "http://localhost:8078" ;;

@@ -179,6 +179,7 @@ graph TB
 | **spring-receiver** | 8076 | Spring Boot 4 + WebFlux | Reactive Spring receiver baseline |
 | **spring-virtual-receiver** | 8078 | Spring Boot 4 + MVC + virtual threads | Blocking Spring receiver baseline |
 | **node-receiver** | 8077 | Node 24 + Fastify | JavaScript/TypeScript receiver baseline |
+| **c-h2o-receiver** | 8079 | C + H2O | Optional local sustained trial |
 | **quarkus-sinker** | 8074 | Quarkus JVM + Kafka Streams | Downstream sinker and persistence stage |
 
 **All services are built using multi-stage Dockerfiles** - no pre-build steps required!
@@ -202,11 +203,11 @@ docker compose up -d --build quarkus-receiver go-receiver
 # Optional persistence through the sinker and PostgreSQL
 docker compose up -d quarkus-sinker
 
-# Build all application images without starting them
+# Build the default receiver and pipeline images without starting them
 docker compose --profile receivers --profile pipeline build
 ```
 
-For grouped startup, `receivers` selects all receivers, `pipeline` selects the sinker and PostgreSQL, `monitoring` selects Prometheus and Grafana, and `tools` selects Kafdrop. See the [quick start](QUICKSTART.md) for credentials and cleanup. When upgrading, remove the old project's containers with `docker compose --profile '*' down` before starting the selected services. This preserves named volumes.
+For grouped startup, `receivers` selects the eight default receiver images, `h2o` selects C + H2O, `pipeline` selects the sinker and PostgreSQL, `monitoring` selects Prometheus and Grafana, and `tools` selects Kafdrop. See the [quick start](QUICKSTART.md) for credentials and cleanup. When upgrading, remove the old project's containers with `docker compose --profile '*' down` before starting the selected services. This preserves named volumes.
 
 ### Test the Endpoints
 
@@ -411,6 +412,15 @@ BENCHMARK_WORKLOAD=sustained scripts/run-benchmark-matrix.sh
 ```
 
 Open `campaign.json` in the printed directory for each receiver's outcome at 8,000 requests/s. A `COMPLETE` run can include both `PASS` and `FAIL`. A `RECEIVER_HOLD` leaves that receiver unscored and lets the others continue. A shared `HOLD` stops the campaign. Inspect each `trial.json` for minute p99, reasons for misses and separate receiver and Kafka CPU and memory figures. Keep the raw output private. One pass cannot establish maximum capacity or a repeatable ranking.
+
+To test **C + H2O** separately on the same local workload, leave loopback port 8079 free. The first command checks configuration without starting traffic. The second builds and qualifies the receiver and runs its trial.
+
+```bash
+python3 -m scripts.sustained --h2o-only --check
+python3 -m scripts.sustained --h2o-only --run
+```
+
+This trial schedules 4 minutes 30 seconds of traffic including calibration and warm-ups. Its report covers C + H2O alone. `COMPLETE` means C earned a `PASS` or `FAIL`. A `RECEIVER_HOLD` produces `PARTIAL` and a nonzero exit. The default seven-receiver run and AWS schedules stay unchanged.
 
 ### Experimental sustained load on AWS
 
@@ -626,11 +636,11 @@ Substitute any service name for a manual Compose build. For the matrix, let the 
 
 ## **11\. Dependency Management**
 
-This project uses automated dependency monitoring via GitHub Dependabot across all 8 services and 5 programming languages.
+Dependabot monitors the default services. Review the [C + H2O build pins](services/c-h2o-receiver/Dockerfile) manually, including upstream advisories, checksums and bundled license notices. Rebuild and rerun conformance after updates.
 
 ### Quick Start
 ```bash
-# Check for updates across all services
+# Check for updates across the default services
 ./scripts/check-dependency-updates.sh
 
 # Check specific service

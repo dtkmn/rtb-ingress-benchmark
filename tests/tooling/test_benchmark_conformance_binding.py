@@ -528,7 +528,8 @@ require('node:module').syncBuiltinESMExports();
         local = {k: v for k, v in AWS_TRIAL.items() if k != 'BENCHMARK_AWS_SUSTAINED'}
         surge = dict(BENCHMARK_WORKLOAD='level4', WARMUP_DURATION='10s', BENCHMARK_AWS_SUSTAINED='1',
                      BENCHMARK_K6_HOST='10.0.0.2', BENCHMARK_TARGET_IP='10.0.0.3')
-        for workload in (local, surge, dict(AWS_TRIAL, BENCHMARK_TARGET_IP='')):
+        for workload in (local, surge, dict(AWS_TRIAL, BENCHMARK_TARGET_IP=''),
+                         dict(AWS_TRIAL, BENCHMARK_SERVICES='c-h2o-receiver')):
             with self.subTest(workload=workload):
                 result, calls, _, _ = self.run_matrix(strict=True, workload=workload)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)

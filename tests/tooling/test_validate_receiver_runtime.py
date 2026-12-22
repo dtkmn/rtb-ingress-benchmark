@@ -19,6 +19,7 @@ def proof(service='go-receiver', mode='confirm', workers=1):
                   'HostConfig': {'Memory': 805306368, 'NanoCpus': 2000000000},
                   'Config': {'Env': [f'{k}={v}' for k, v in env.items()], 'Cmd': ['-Xmx512m']}}]
     snapshots = []
+    kind = {'quarkus-receiver-native': 'native', 'c-h2o-receiver': 'c-h2o'}.get(service, 'jvm')
     process_workers = service in validator.PROCESS_WORKERS
     for index in range(workers if process_workers else 1):
         controls = {key: {'status': 'not_applicable' if mode == 'http-only' else 'applied',
@@ -32,7 +33,7 @@ def proof(service='go-receiver', mode='confirm', workers=1):
                           'scope': 'worker_process' if process_workers else 'process',
                           'telemetry': {'profile': 'controlled', **{k: False for k in validator.OPTIONAL_WORK},
                                         'evidence': 'Live pipeline/registry inspection after traffic'},
-                          'runtime': {'pid': 100 + index, 'kind': 'native' if service == 'quarkus-receiver-native' else 'jvm', 'version': 'observed runtime version',
+                          'runtime': {'pid': 100 + index, 'kind': kind, 'version': 'observed runtime version',
                                       'http_parallelism': {'control': control, 'requested': int(env[control]),
                                                            'effective': 1, 'evidence': 'Live execution group'},
                                       'heap': {'max_bytes': 536870912, 'vm_max_heap_bytes': 536870912, 'gc': ['observed collector'], 'evidence': 'Live runtime APIs'},

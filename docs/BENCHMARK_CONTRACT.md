@@ -131,7 +131,8 @@ Native heap limits reach the executable through explicit `-Xmx`/`-Xms` arguments
 
 `python3 -m scripts.lib.run_conformance_gate --build` runs the shared raw-input/record corpus,
 healthy broker observations, runtime readback, final drains and opt-in fault
-schedules against all eight images and all modes. It uses an isolated owned
+schedules against the eight default images in all modes. Select the local C + H2O
+image separately with `--services c-h2o-receiver`. The gate uses an isolated owned
 Compose project and removes its containers/network/broker volume on completion.
 HTTP-only checks run before its broker starts. The fault profile uses one serving
 worker, the default 1,024-record/16-MiB/128-preparation bounds and actual 30-second
@@ -386,6 +387,8 @@ Use the [traffic surge benchmark](../QUICKSTART.md#performance-testing) to compa
 The [local sustained campaign](../README.md#sustained-load-at-5-ms-p99) runs k6, a warmed receiver and Kafka on a single host. The [experimental AWS campaign](AWS_SUSTAINED.md) runs k6 on a separate host. Both test the seven `strict-1` receivers individually. These are Quarkus JVM, Quarkus Native, Go, Rust, Python FastAPI, Spring WebFlux and Node.js Fastify. Spring MVC with virtual threads is outside this profile.
 
 Both campaigns use the [surge benchmark's](#traffic-surge-benchmark) unfiltered payload and Kafka settings, with 400 fixed k6 virtual users. Each receiver has 2 CPUs and 768 MiB. Kafka has 2 CPUs and 1 GiB. Confirm mode waits for the leader acknowledgement with one partition and one producer lane. The runner requests 0 ms linger and a 131,072-byte batch. Check each client's effective settings, particularly Go's 1 ns minimum and KafkaJS's lack of both controls. Keep the checkout unchanged throughout the campaign.
+
+The optional local `--h2o-only` trial applies these controls and the same scoring rules to C with one H2O event loop and one librdkafka producer. It uses `127.0.0.1:8079` and produces a separate report. A `COMPLETE` result there covers only C + H2O.
 
 **Schedule.** Run each receiver once in the order above. Schedule independent arrivals at **8,000 requests/s for three minutes** per receiver. The seven measured windows total 21 minutes. Calibration and warm-ups bring scheduled traffic to 31 minutes 30 seconds locally and 32 minutes 40 seconds on AWS. Allow additional time for setup, builds, conformance, drain and cleanup.
 

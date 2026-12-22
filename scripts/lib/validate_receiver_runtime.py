@@ -32,7 +32,8 @@ CONTROLS = {
 PROCESS_WORKERS = ('node-receiver', 'python-receiver')
 LANES = {'quarkus-receiver': 'quarkus-jvm', 'quarkus-receiver-native': 'quarkus-native',
          'spring-receiver': 'spring-webflux', 'spring-virtual-receiver': 'spring-virtual',
-         'go-receiver': 'go', 'rust-receiver': 'rust', 'python-receiver': 'python', 'node-receiver': 'node'}
+         'go-receiver': 'go', 'rust-receiver': 'rust', 'python-receiver': 'python', 'node-receiver': 'node',
+         'c-h2o-receiver': 'c-h2o'}
 
 
 def byte_size(value):
@@ -149,6 +150,8 @@ def validate(service, snapshots, inspect, cpus, memory, fairness_profile, cpuset
             require(bool(telemetry.get('evidence')), f'{label}: telemetry evidence is absent')
             runtime = snapshot['runtime']
             require(bool(runtime.get('kind')), f'{label}: runtime identity missing')
+            if service == 'c-h2o-receiver':
+                require(runtime.get('kind') == 'c-h2o', f'{label}: expected the native C + H2O runtime')
             require(bool(runtime.get('version')) or service == 'rust-receiver' and bool(runtime.get('version_evidence')),
                     f'{label}: runtime version or declared native version limit missing')
             if service.startswith(('spring-', 'quarkus-')):

@@ -61,6 +61,20 @@ class CampaignTests(unittest.TestCase):
         observation, = report["observations"]
         self.assertIn("changed", observation["reasons"][0])
 
+    def test_h2o_trial_is_local_and_scores_only_its_own_receiver(self):
+        services = ("c-h2o-receiver",)
+        with self.assertRaises(ValueError):
+            sustained.run_campaign({}, self.directory, external=object(), services=services)
+        with patch.object(sustained, "execute", return_value=0) as launch, redirect_stdout(io.StringIO()), \
+                patch.object(sustained, "evaluate", return_value={"status": "PASS", "reasons": []}):
+            self.assertEqual(sustained.run_campaign({}, self.directory, services=services), 0)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[0]["BENCHMARK_SERVICES"], services[0])
+        report = json.loads((self.directory / "campaign.json").read_text())
+        self.assertEqual(list(report["inputs"]["sources"]), list(services))
+        self.assertEqual(report["status"], "COMPLETE")
+        self.assertEqual(sustained.campaign_status(report["results"]), "HOLD")
+
     def test_cancel_signals_group_and_cleans_only_its_projects(self):
         env = sustained.trial_env({}, self.trial, self.directory)
         gate = self.directory / "conformance"

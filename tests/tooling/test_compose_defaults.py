@@ -42,6 +42,7 @@ class ComposeDefaults(unittest.TestCase):
             ((), {'kafka'}),
             (('postgres',), {'postgres'}),
             (('quarkus-receiver',), {'kafka', 'quarkus-receiver'}),
+            (('c-h2o-receiver',), {'kafka', 'c-h2o-receiver'}),
             (('quarkus-sinker',), {'kafka', 'postgres', 'quarkus-sinker'}),
             (('grafana',), {'grafana', 'prometheus'}),
         ]:
@@ -57,7 +58,7 @@ class ComposeDefaults(unittest.TestCase):
                 self.assertEqual(port.get('host_ip'), '127.0.0.1', name)
                 self.assertEqual(port['protocol'], 'tcp', name)
                 published.add(int(port['published']))
-        self.assertEqual(published, {3000, 5432, *range(8070, 8079), 9000, 9090, 9092})
+        self.assertEqual(published, {3000, 5432, *range(8070, 8080), 9000, 9090, 9092})
 
     def test_grafana_requires_login_and_an_external_secret(self):
         config = render('grafana')

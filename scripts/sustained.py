@@ -15,7 +15,7 @@ import tempfile
 
 from .lib.run_conformance_gate import GATE_FILES, fingerprint, service_fingerprint
 from .lib.sustained_metrics import P99_LIMIT_MS, assess
-from .lib.sustained_plan import MINUTES, RATE, SERVICES, Trial, campaign, campaign_status
+from .lib.sustained_plan import H2O_ONLY, MINUTES, RATE, SERVICES, Trial, campaign, campaign_status
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -169,8 +169,9 @@ def cleanup(env, log):
         if not re.fullmatch("rtb-f5-[a-f0-9]{12}", project):
             raise ValueError("Unexpected conformance project")
         projects.append(project)
+    profile = "h2o" if env["BENCHMARK_SERVICES"] in H2O_ONLY else "receivers"
     for project in projects:
-        subprocess.run(["docker", "compose", "-p", project, "--profile", "receivers", "down", "--volumes"],
+        subprocess.run(["docker", "compose", "-p", project, "--profile", profile, "down", "--volumes"],
                        env=env, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, timeout=120, check=True)
 
 
@@ -194,14 +195,16 @@ def execute(env, log, minutes):
                 cleanup(env, log)
 
 
-def run_campaign(base, output, *, external=None):
+def run_campaign(base, output, *, external=None, services=SERVICES):
+    if services != SERVICES and (external or services != H2O_ONLY):
+        raise ValueError("Only the local C + H2O trial may use a separate schedule")
     sequence = []
 
     def snapshot():
-        return inputs(external.files) if external else inputs()
+        return inputs(external.files) if external else inputs(services=services)
 
     protocol = {"scope": external.scope if external else "Local receiver plus Kafka. Receiver-only attribution withheld",
-                "p99_ms": P99_LIMIT_MS, "vus": 400, "rate": RATE, "minutes": MINUTES, "services": SERVICES,
+                "p99_ms": P99_LIMIT_MS, "vus": 400, "rate": RATE, "minutes": MINUTES, "services": services,
                 "inputs": snapshot(), "observations": sequence}
     if external:
         protocol.update(external.identity)
@@ -235,9 +238,9 @@ def run_campaign(base, output, *, external=None):
         print(item["status"], *item["reasons"], flush=True)
         return item["status"]
 
-    outcomes = campaign(run)
+    outcomes = campaign(run, services=services)
     protocol["results"] = outcomes
-    status = protocol["status"] = campaign_status(outcomes)
+    status = protocol["status"] = campaign_status(outcomes, services=services)
     save(path, protocol)
     for service, row in outcomes.items():
         print(service, row["status"])
@@ -262,17 +265,22 @@ def main():
     mode.add_argument("--check", action="store_true", help="Validate inputs without starting services or load")
     mode.add_argument("--run", action="store_true", help="Run the local sustained campaign")
     mode.add_argument("--calibration", nargs=2, metavar=("DIRECTORY", "RATE"))
+    parser.add_argument("--h2o-only", action="store_true", help="Select just the local C + H2O receiver")
     args = parser.parse_args()
     if args.calibration:
+        if args.h2o_only:
+            parser.error("--h2o-only requires --check or --run")
         calibration(Path(args.calibration[0]), int(args.calibration[1]))
         return 0
     base = environment()
-    print(f"Sustained Kafka confirm · {len(SERVICES)} receivers · {RATE:,}/s for {MINUTES} min each · "
+    services = H2O_ONLY if args.h2o_only else SERVICES
+    selection = "C + H2O" if args.h2o_only else f"{len(services)} receivers"
+    print(f"Sustained Kafka confirm · {selection} · {RATE:,}/s for {MINUTES} min each · "
           f"400 fixed VUs · p99 <= {P99_LIMIT_MS:g} ms per minute", flush=True)
     parent = Path(base.get("OUT_DIR") or Path.home() / ".local/state/rtb-ingress-benchmark").resolve()
     if parent.is_relative_to(ROOT):
         raise ValueError("Select an OUT_DIR outside the checkout for private campaign evidence")
-    for service in SERVICES:
+    for service in services:
         trial = Trial(service)
         subprocess.run(MATRIX, env=trial_env(base, trial, parent, check=True),
                        cwd=ROOT, check=True, timeout=60)
@@ -285,7 +293,7 @@ def main():
     print(f"Private campaign evidence: {output}", flush=True)
     previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
-        return run_campaign(base, output)
+        return run_campaign(base, output, services=services)
     finally:
         signal.signal(signal.SIGTERM, previous)
 

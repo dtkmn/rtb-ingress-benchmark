@@ -93,7 +93,7 @@ def json_command(args):
 
 def receiver_config(services):
     # Plain Compose startup intentionally leaves every receiver offline.
-    selected = [name for name in SERVICES if name in services]
+    selected = [name for name in runtime.LANES if name in services]
     if not selected or len(selected) != len(services):
         raise ValueError('Expected distinct, known benchmark receivers')
     return json_command(['docker', 'compose', 'config', '--format', 'json', 'kafka', *selected])
@@ -197,7 +197,7 @@ def verify_profile_evidence(item, service, mode, faults_enabled, image_id, budge
         if terminal['passed'] or terminal['observed_workers'] != 1:
             raise AssertionError('Expected fault drain did not retain its actual terminal worker')
         expiration = {'node-receiver': 'deadline_exceeded', 'python-receiver': 'timed_out',
-                      'rust-receiver': 'timed_out', 'go-receiver': 'incomplete'}.get(service)
+                      'rust-receiver': 'timed_out', 'c-h2o-receiver': 'timed_out', 'go-receiver': 'incomplete'}.get(service)
         lifecycle = (r'drain_complete must be true|drain_timed_out must be false' if expected_format == 'java'
                      else r"drain_result must be settled \(observed '" + re.escape(expiration) + r"'\)")
         allowed = re.compile(r'^(?:pid:\d+|single_process): (?:'
@@ -675,7 +675,7 @@ class Gate:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--services', choices=SERVICES, nargs='+', default=list(SERVICES))
+    parser.add_argument('--services', choices=runtime.LANES, nargs='+', default=list(SERVICES))
     parser.add_argument('--image-tag', default='benchmark-local')
     parser.add_argument('--build', action='store_true')
     parser.add_argument('--parallelism', type=int, choices=(1, 2, 3, 4), default=2,
