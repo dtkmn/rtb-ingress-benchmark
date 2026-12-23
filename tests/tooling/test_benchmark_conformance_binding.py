@@ -12,6 +12,12 @@ import unittest
 MATRIX = Path(__file__).resolve().parents[2] / 'scripts/run-benchmark-matrix.sh'
 APPROVED = 'sha256:' + 'a' * 64
 REPLACEMENT = 'sha256:' + 'b' * 64
+SUSTAINED_TRIAL = dict(BENCHMARK_WORKLOAD='sustained-trial', WARMUP_DURATION='10s', RATE='8000',
+                       DURATION='3m', COMPOSE_PROJECT_NAME='rtb-sustained-' + 'b' * 24)
+AWS_TRIAL = dict(SUSTAINED_TRIAL, BENCHMARK_AWS_SUSTAINED='1',
+                 BENCHMARK_K6_HOST='10.0.0.2', BENCHMARK_TARGET_IP='10.0.0.3',
+                 LMT_PERCENT='0', BLOCKED_IP_PERCENT='0', COMPOSE_FILE='docker-compose.yml')
+AWS_GO = dict(AWS_TRIAL, BENCHMARK_WORKLOAD='go-kafka-trial', BENCHMARK_AWS_GO_DIAGNOSTIC='1', RATE='10000')
 
 
 class ImageBindingTests(unittest.TestCase):
@@ -78,7 +84,7 @@ class ImageBindingTests(unittest.TestCase):
         shutil.copyfile(MATRIX, root / 'scripts/run-benchmark-matrix.sh')
         if workload and ('BENCHMARK_K6_HOST' in workload or 'BENCHMARK_TARGET_IP' in workload):
             (root / 'k6').mkdir()
-            for name in ('remote.py', 'calibrate.mjs', 'load-test.js'):
+            for name in ('remote.py', 'remote_sustained.py', 'calibrate.mjs', 'load-test.js'):
                 shutil.copyfile(MATRIX.parents[1] / 'k6' / name, root / 'k6' / name)
             # Exercise the calibration runner and its child processes without opening a socket.
             (root / 'offline.cjs').write_text("""
@@ -86,6 +92,20 @@ require('node:http').Server.prototype.listen = function (port, host) {
     require('node:assert').deepStrictEqual([port, host], [8074, process.env.BENCHMARK_TARGET_IP]);
     this.address = () => ({ port });
     this.close = () => {};
+    if (process.env.BENCHMARK_AWS_SUSTAINED === '1') {
+        // Deliver synthetic POSTs to the real counter without opening a listener.
+        const child = require('node:child_process');
+        const spawn = child.spawn;
+        child.spawn = (file, args, options) => {
+            const request = { method: 'POST', url: '/bid-request', resume() {}, on(event, done) { done(); } };
+            const response = { writeHead() { return this; }, end() {} };
+            const { RATE, DURATION } = options.env;
+            const count = Number(RATE) * (DURATION === '10s' ? 10 : 60);
+            for (let i = 0; i < count; i++) this.emit('request', request, response);
+            return spawn(file, args, options);
+        };
+        require('node:module').syncBuiltinESMExports();
+    }
     process.nextTick(() => this.emit('listening'));
 };
 """)
@@ -93,7 +113,7 @@ require('node:http').Server.prototype.listen = function (port, host) {
         commands = root / 'bin'
         commands.mkdir()
         events = root / 'events.jsonl'
-        output = root / 'output'
+        output = root / ('aws-sustained' if workload and workload.get('BENCHMARK_AWS_SUSTAINED') else 'output')
         if reuse_output:
             output.mkdir()
             (output / 'run-meta.txt').write_text('previous run')
@@ -112,10 +132,10 @@ def event(kind, **extra):
         stream.write(json.dumps({'kind': kind, **extra}) + '\\n')
 if name == 'python3':
     script = args[1] if args[:1] == ['-m'] else args[0]
-    if script == 'k6/remote.py':
+    if script in ('k6/remote.py', 'k6/remote_sustained.py'):
         sys.exit('The generator must not reuse the Python shim cached from PATH')
     if script == 'scripts.lib.run_conformance_gate':
-        event('gate', args=args)
+        event('gate', args=args, compose_file=os.getenv('COMPOSE_FILE'))
         if '--output' in args:
             out = Path(args[args.index('--output') + 1]); out.mkdir(parents=True, exist_ok=True)
             (out / 'summary.json').write_text(os.environ['BINDING_REPORT'])
@@ -125,15 +145,22 @@ if name == 'python3':
     if script == 'scripts.lib.validate_receiver_runtime':
         event('runtime_guard'); sys.exit(int(os.environ['BINDING_RUNTIME_FAIL']))
     if script == 'scripts.lib.validate_receiver_drain':
+        if os.getenv('BINDING_FAIL_DRAIN'): sys.exit(1)
         Path(args[args.index('--output')+1]).write_text('{"aggregate":{"client_succeeded":123}}')
         event('drain_guard'); sys.exit(0)
+    if script == 'scripts.sustained' and '--calibration' in args:
+        event('sustained_calibration', rate=args[-1])
+        sys.exit(int(os.getenv('BINDING_CALIBRATION_EXIT', '0')))
     if script == 'scripts/collate-benchmark-results.py':
+        if '--check-warmup' in args:
+            event('check_warmup'); sys.exit(int(os.getenv('BINDING_WARMUP_EXIT', '0')))
         if '--calibration' in args:
             event('calibration_check'); sys.exit(int(os.getenv('BINDING_CALIBRATION_EXIT', '0')))
-        event('collate'); sys.exit(0)
+        event('collate'); sys.exit(int(os.getenv('BINDING_COLLATE_EXIT', '0')))
     os.execv(os.environ['BINDING_REAL_PYTHON'], [os.environ['BINDING_REAL_PYTHON'], *args])
 elif name == 'git':
-    if args and args[0] == 'rev-parse': print('fixture-head')
+    if args and args[0] == 'rev-parse': print('a' * 40)
+    if args and args[0] == 'status' and os.getenv('BINDING_DIRTY'): print(' M fixture')
 elif name == 'docker':
     event('docker', args=args, gomaxprocs=os.environ.get('GOMAXPROCS'), compose_file=os.getenv('COMPOSE_FILE'))
     if args[:1] == ['version'] or args[:2] == ['compose', 'version']: print('fixture-version')
@@ -147,6 +174,8 @@ elif name == 'docker':
             fmt = args[args.index('--format')+1]
             if 'NanoCpus' in fmt:
                 print(os.getenv('BINDING_KAFKA_LIMITS', '2000000000 1073741824'))
+            elif 'RestartCount' in fmt:
+                print(os.getenv('BINDING_RUNNING', 'true false 0'))
             else:
                 print('2026-10-15T00:00:00Z' if 'StartedAt' in fmt else 'running')
         else:
@@ -155,7 +184,15 @@ elif name == 'docker':
             env = [key + '=' + os.environ[key] for key in ('BENCHMARK_DELIVERY_MODE', 'BENCHMARK_KAFKA_ACKS',
                                                           'BENCHMARK_KAFKA_LINGER_MS', 'BENCHMARK_KAFKA_BATCH_BYTES')
                    if key != os.environ['BINDING_OVERRIDE']]
-            print(json.dumps([{'Id': 'c'*64, 'Image': actual,
+            if ('go-kafka-diagnostic.yml' in os.getenv('COMPOSE_FILE', '') and service == 'go-receiver'
+                    and os.environ['BINDING_OVERRIDE'] != 'BENCHMARK_GO_KAFKA_DIAGNOSTICS'):
+                env.append('BENCHMARK_GO_KAFKA_DIAGNOSTICS=1')
+            ports = {}
+            receiver_ports = {'go-receiver': '8072', 'c-h2o-receiver': '8079'}
+            if service in receiver_ports and os.getenv('BENCHMARK_AWS_SUSTAINED') == '1':
+                ips = ('127.0.0.1', os.getenv('BINDING_PRIVATE_IP', os.environ['BENCHMARK_TARGET_IP']))
+                ports['8080/tcp'] = [dict(HostIp=ip, HostPort=receiver_ports[service]) for ip in ips]
+            print(json.dumps([{'Id': 'c'*64, 'Image': actual, 'NetworkSettings': {'Ports': ports},
                                'Config': {'Env': env, 'Image': 'benchmark-local:stable-tag'}, 'State': {'Status': 'running'}}]))
     elif args[:1] == ['stats']:
         print('{}')
@@ -189,15 +226,27 @@ elif name == 'ssh':
     result = Path('ssh-result').read_text()
     if result == '255': sys.exit(255)
     if result == 'missing': sys.exit(0)
-    print('{"metrics":{"http_reqs":{"count":0}}}')
-    if ':8072 ' in script and 'DURATION=90s' in script: sys.exit(int(result))
+    if ':8074 ' in script and 'BENCHMARK_AWS_SUSTAINED=1' in script:
+        rate = int(script.split(' RATE=')[1].split()[0])
+        count = rate * (10 if 'DURATION=10s' in script else 60)
+        checks = dict(passes=count, fails=0)
+        print(json.dumps(dict(metrics=dict(http_reqs=dict(count=count, rate=rate), vus_max=dict(value=400),
+              iterations=dict(count=count), accepted_responses=dict(count=count), http_req_failed=dict(value=0),
+              valid_responses=checks, checks=checks))))
+    else:
+        print('{"metrics":{"http_reqs":{"count":0}}}')
+    if ':8072 ' in script and 'DURATION=10s' not in script: sys.exit(int(result))
 elif name == 'k6':
     event('k6', base_url=os.environ['BASE_URL'], warmup='--quiet' in args, gomaxprocs=os.environ.get('GOMAXPROCS'),
+          sustained=os.getenv('SUSTAINED_MINUTES'),
           traffic=[os.environ.get(key) for key in ('TRAFFIC_RATES', 'RATE', 'DURATION', 'PREALLOCATED_VUS', 'MAX_VUS')])
     if '--quiet' not in args and os.environ['BINDING_STATS_FAIL'] == '1':
         import time
         time.sleep(0.3)  # Let the failed collector exit before the simulated run finishes.
     if '--summary-export' in args: Path(args[args.index('--summary-export')+1]).write_text('{}')
+    if os.getenv('SUSTAINED_MINUTES'):
+        print(os.getenv('BINDING_MEASURED_LOG', ''))
+        sys.exit(int(os.getenv('BINDING_MEASURED_EXIT', '0')))
     if '--quiet' not in args: sys.exit(int(os.getenv('BINDING_K6_EXIT', '0')))
 else:
     raise RuntimeError('Unexpected stub command: ' + name)
@@ -220,7 +269,10 @@ else:
                    BINDING_STATS_FAIL='1' if stats_fail else '0', BINDING_OVERRIDE=override)
         if workload:
             env.pop('DURATION')
-            if workload.get('BENCHMARK_WORKLOAD') == 'level4':
+            if workload.get('BENCHMARK_AWS_SUSTAINED'):
+                # Exercise the checked-out binding validator against the fake Docker inspection.
+                env.update(HOME=str(root), PYTHONPATH=str(MATRIX.parents[1]), PYTHONDONTWRITEBYTECODE='1')
+            if workload.get('BENCHMARK_WORKLOAD') in ('level4', 'sustained-trial', 'go-kafka-trial'):
                 # Calibration and every window must use the selected binary, even with a different k6 on PATH.
                 pinned = root / 'selected bin' / 'k6'
                 pinned.parent.mkdir()
@@ -320,6 +372,178 @@ require('node:module').syncBuiltinESMExports();
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(message, result.stderr)
                     self.assertNotIn('Unexpected calibration startup', result.stderr)
+
+    def test_go_kafka_linger_is_local_and_measured_only_after_the_gate(self):
+        workload = dict(BENCHMARK_WORKLOAD='go-kafka-trial', WARMUP_DURATION='10s', RATE='10000',
+                        DURATION='3m', COMPOSE_PROJECT_NAME='rtb-sustained-' + 'b' * 24,
+                        BENCHMARK_KAFKA_LINGER_MS='1')
+        result, calls, output, _ = self.run_matrix(strict=True, workload=workload)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(dict(kind='sustained_calibration', rate='12500'), calls)
+        gate, = (e for e in calls if e['kind'] == 'gate')
+        self.assertNotIn('go-kafka-diagnostic', gate['compose_file'] or '')
+        self.assertIn('workload=go-kafka', (output / 'run-meta.txt').read_text())
+        self.assertEqual([e['traffic'] for e in calls if e['kind'] == 'k6'][-1],
+                         ['', '10000', '3m', '400', '400'])
+        result, calls, _, _ = self.run_matrix(strict=True, workload=workload,
+                                               override='BENCHMARK_GO_KAFKA_DIAGNOSTICS')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(e['kind'] == 'k6' for e in calls))
+        for override in (dict(MAX_VUS='401'), dict(BENCHMARK_KAFKA_LINGER_MS='2'),
+                         dict(BENCHMARK_WORKLOAD='sustained-trial', RATE='8000'), dict(BENCHMARK_AWS_SUSTAINED='1'),
+                         dict(BENCHMARK_TARGET_IP='10.0.0.3', BENCHMARK_K6_HOST='10.0.0.2')):
+            with self.subTest(override=override):
+                result, calls, _, _ = self.run_matrix(strict=True, workload=workload | override)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(e['kind'] in ('k6', 'ssh', 'gate') for e in calls))
+
+    def test_sustained_trial_qualifies_load_and_warmup_before_measurement(self):
+        result, calls, output, _ = self.run_matrix(services=('python-receiver',), strict=True, workload=SUSTAINED_TRIAL)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(dict(kind='sustained_calibration', rate='10000'), calls)
+        self.assertIn('workload=sustained', (output / 'run-meta.txt').read_text())
+        self.assertEqual([e['kind'] for e in calls if e['kind'] in
+                          ('sustained_calibration', 'gate', 'check_warmup', 'k6', 'drain_guard', 'collate')],
+                         ['sustained_calibration', 'gate', 'k6', 'k6', 'check_warmup', 'k6', 'drain_guard', 'collate'])
+        self.assertEqual([e['sustained'] for e in calls if e['kind'] == 'k6'], [None, None, '3'])
+        warm = ['', '3000', '10s', '400', '400']
+        self.assertEqual([e['traffic'] for e in calls if e['kind'] == 'k6'],
+                         [warm, warm, ['', '8000', '3m', '400', '400']])
+        self.assertEqual([e['count'] for e in calls if e['kind'] == 'offsets'], ['0', '123'])
+        for key, value, runs in [('BINDING_CALIBRATION_EXIT', '1', 0), ('BINDING_WARMUP_EXIT', '1', 2),
+                                 ('BINDING_RUNNING', 'true false 1', 3), ('BINDING_FAIL_DRAIN', '1', 3),
+                                 ('RATE', '10000', 0), ('DURATION', '10m', 0),
+                                 ('BENCHMARK_K6_HOST', '10.0.0.2', 0), ('BENCHMARK_KAFKA_LINGER_MS', '10', 0)]:
+            with self.subTest(key=key):
+                result, calls, _, _ = self.run_matrix(strict=True, workload=SUSTAINED_TRIAL | {key: value})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(sum(e['kind'] == 'k6' for e in calls), runs)
+                self.assertFalse(any(e['kind'] in ('collate', 'ssh') for e in calls))
+
+    def test_sustained_marks_only_measured_thresholds_after_successful_collation(self):
+        drops = ('level=warning msg="Insufficient VUs, reached 400 active VUs and cannot initialize more"\n'
+                 'level=error msg="thresholds on metrics \'dropped_iterations\' have been crossed"\n')
+        for code, log, collate, eligible in (
+                ('99', drops, '0', True), ('99', drops, '99', False),
+                ('0', drops, '0', False), ('99', drops + '1 interrupted iterations', '0', False),
+                ('99', drops + 'level=warning msg="Request failed"', '0', False),
+                ('99', drops + 'level=error msg="connection closed"', '0', False)):
+            with self.subTest(code=code, log=log, collate=collate):
+                result, calls, output, _ = self.run_matrix(strict=True, workload=dict(
+                    SUSTAINED_TRIAL, BINDING_MEASURED_EXIT=code, BINDING_MEASURED_LOG=log,
+                    BINDING_COLLATE_EXIT=collate))
+                self.assertEqual(result.returncode, 99, result.stdout + result.stderr)
+                self.assertIn(dict(kind='collate'), calls)
+                marker = output / 'go-receiver-run-01-matrix.exit'
+                self.assertEqual(marker.read_text().strip() if marker.exists() else None, '99' if eligible else None)
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for offline calibration')
+    def test_aws_threshold_marker_is_exclusive_to_the_sustained_campaign(self):
+        for workload in (AWS_TRIAL, AWS_GO):
+            with self.subTest(workload=workload):
+                result, _, output, _ = self.run_matrix(strict=True, workload=dict(workload, BINDING_SSH_RESULT='99'))
+                self.assertEqual(result.returncode, 99, result.stdout + result.stderr)
+                self.assertEqual((output / 'go-receiver-run-01-summary.exit').read_text().strip(), '99')
+                self.assertEqual((output / 'go-receiver-run-01-matrix.exit').exists(), workload == AWS_TRIAL)
+
+    def assert_aws_trial(self, workload, *, calibration_rate, compose_suffix='', service='go-receiver', port=8072):
+        result, calls, output, _ = self.run_matrix(strict=True, cached=False, workload=workload, services=(service,))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([e['kind'] for e in calls if e['kind'] in
+                          ('gate', 'ssh', 'k6', 'sustained_calibration', 'runtime_guard', 'check_warmup', 'collate')],
+                         ['gate', 'ssh', 'ssh', 'sustained_calibration', 'runtime_guard',
+                          'ssh', 'ssh', 'check_warmup', 'ssh', 'collate'])
+        self.assertEqual(next(e['compose_file'] for e in calls if e['kind'] == 'gate'), 'docker-compose.yml')
+        self.assertIn(dict(kind='sustained_calibration', rate=calibration_rate), calls)
+        override = output / 'private.yml'
+        self.assertEqual(override.read_text().splitlines(), ['services:', f'  {service}:',
+                                                            f'    ports: ["10.0.0.3:{port}:8080"]'])
+        up = [e for e in calls if e.get('args', [])[:2] == ['compose', 'up']]
+        self.assertEqual([e['args'][-1] for e in up], ['kafka', service])
+        compose = f'docker-compose.yml:{override}:docker-compose.benchmark.yml{compose_suffix}'
+        self.assertEqual({e['compose_file'] for e in up}, {compose})
+        self.assertTrue(any(e['kind'] == 'curl' and f'http://localhost:{port}/benchmark/state' in e['args'] for e in calls))
+        windows = [(8074, '10s', 3000), (8074, '1m', calibration_rate), (port, '10s', 3000),
+                   (port, '10s', 3000), (port, workload['DURATION'], workload['RATE'])]
+        for call, (port, duration, rate) in zip([e for e in calls if e['kind'] == 'ssh'], windows, strict=True):
+            self.assertIn('ubuntu@10.0.0.2', call['args'])
+            self.assertEqual('BENCHMARK_AWS_H2O_ONLY=1' in call['script'], service == 'c-h2o-receiver')
+            self.assertIn(f'BASE_URL=http://10.0.0.3:{port} DURATION={duration} RATE={rate} ', call['script'])
+            self.assertIn('PREALLOCATED_VUS=400 MAX_VUS=400', call['script'])
+            if duration.endswith('m'):
+                self.assertIn(f'SUSTAINED_MINUTES={duration[:-1]} ', call['script'])
+            else:
+                self.assertNotIn('SUSTAINED_MINUTES=', call['script'])
+        return output
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for offline calibration')
+    def test_aws_h2o_only_uses_the_sustained_schedule_on_its_own_port(self):
+        self.assert_aws_trial(dict(AWS_TRIAL, BENCHMARK_AWS_H2O_ONLY='1'), calibration_rate='10000',
+                              service='c-h2o-receiver', port=8079)
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for offline calibration')
+    def test_aws_go_only_enables_the_observer_after_conformance_and_calibration(self):
+        for linger in ('0', '1'):
+            with self.subTest(linger=linger):
+                output = self.assert_aws_trial(
+                    dict(AWS_GO, BENCHMARK_KAFKA_LINGER_MS=linger), calibration_rate='12500',
+                    compose_suffix=':scripts/lib/go-kafka-diagnostic.yml')
+                meta = (output / 'run-meta.txt').read_text().splitlines()
+                for line in ('profile=aws-go-diagnostic', 'generator=external', 'workload=go-kafka',
+                             f'kafka_linger_ms={linger}', 'kafka_batch_bytes=131072', 'p99_ms=5'):
+                    self.assertIn(line, meta)
+
+    def test_aws_go_requires_matching_mode_and_private_transport(self):
+        for workload in ({k: v for k, v in AWS_GO.items() if k != 'BENCHMARK_AWS_GO_DIAGNOSTIC'},
+                         {k: v for k, v in AWS_GO.items() if k != 'BENCHMARK_AWS_SUSTAINED'},
+                         dict(AWS_GO, BENCHMARK_AWS_GO_DIAGNOSTIC='0'),
+                         dict(AWS_TRIAL, BENCHMARK_AWS_GO_DIAGNOSTIC='1'),
+                         dict(AWS_GO, BENCHMARK_K6_HOST=''), dict(AWS_GO, RATE='8000'),
+                         dict(AWS_GO, BENCHMARK_SERVICES='rust-receiver'), dict(AWS_GO, MAX_VUS='399')):
+            with self.subTest(workload=workload):
+                result, calls, _, _ = self.run_matrix(strict=True, workload=workload)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertFalse(calls)
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for offline calibration')
+    def test_aws_sustained_gates_on_loopback_and_uses_the_private_route_for_all_windows(self):
+        from scripts.aws_sustained import Profile, Trial
+
+        output = self.assert_aws_trial(AWS_TRIAL, calibration_rate='10000')
+        profile = Profile('c' * 24, 'a' * 40, 'campaign')
+        trial = Trial('go-receiver')
+        profile.verify_trial(output, trial)
+        meta = output / 'run-meta.txt'
+        meta.write_text(meta.read_text().replace('generator=external', 'generator=local'))
+        with self.assertRaisesRegex(ValueError, 'metadata'):
+            profile.verify_trial(output, trial)
+
+    @unittest.skipUnless(shutil.which('node'), 'requires Node.js for offline calibration')
+    def test_aws_sustained_stops_without_local_fallback(self):
+        for key, value, windows, reason in (
+                ('BINDING_DIRTY', '1', 0, 'clean revision'),
+                ('BINDING_SSH_RESULT', '255', 1, 'Calibration failed'),
+                ('BINDING_PRIVATE_IP', '0.0.0.0', 2, 'receiver bindings')):
+            with self.subTest(key=key):
+                result, calls, _, _ = self.run_matrix(strict=True, workload=AWS_TRIAL | {key: value})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(sum(e['kind'] == 'ssh' for e in calls), windows)
+                self.assertFalse(any(e['kind'] in ('k6', 'runtime_capture', 'collate') for e in calls))
+
+    def test_aws_sustained_requires_explicit_opt_in_separate_from_level4(self):
+        local = {k: v for k, v in AWS_TRIAL.items() if k != 'BENCHMARK_AWS_SUSTAINED'}
+        surge = dict(BENCHMARK_WORKLOAD='level4', WARMUP_DURATION='10s', BENCHMARK_AWS_SUSTAINED='1',
+                     BENCHMARK_K6_HOST='10.0.0.2', BENCHMARK_TARGET_IP='10.0.0.3')
+        for workload in (local, surge, dict(AWS_TRIAL, BENCHMARK_TARGET_IP=''),
+                         dict(AWS_TRIAL, BENCHMARK_SERVICES='c-h2o-receiver'),
+                         dict(AWS_TRIAL, BENCHMARK_AWS_H2O_ONLY='1'),
+                         dict(AWS_GO, BENCHMARK_AWS_H2O_ONLY='1'),
+                         dict(SUSTAINED_TRIAL, BENCHMARK_SERVICES='c-h2o-receiver', BENCHMARK_AWS_H2O_ONLY='1')):
+            with self.subTest(workload=workload):
+                result, calls, _, _ = self.run_matrix(strict=True, workload=workload)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertFalse(calls)
 
     def test_level4_calibrates_then_conditions_and_warms_the_same_receiver(self):
         workload = {'BENCHMARK_WORKLOAD': 'level4', 'WARMUP_DURATION': '10s'}

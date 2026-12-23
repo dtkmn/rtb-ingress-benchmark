@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -55,6 +56,9 @@ func TestTelemetryProfilesControlActualRouterWork(t *testing.T) {
 				t.Fatal(err)
 			}
 			telemetry := meta["telemetry"].(map[string]any)
+			if _, ok := telemetry["kafka_diagnostics"]; ok {
+				t.Fatal("default receiver claims producer instrumentation")
+			}
 			for _, key := range []string{"access_log", "body_size_metrics", "request_latency_histogram"} {
 				if telemetry[key] != (profile == "operational") {
 					t.Fatalf("metadata%s does not match installation: %+v", key, telemetry)
@@ -64,6 +68,28 @@ func TestTelemetryProfilesControlActualRouterWork(t *testing.T) {
 				t.Fatal("incorrect runtime/heap claim")
 			}
 		})
+	}
+}
+
+func TestGoKafkaDiagnosticsRuntimeReportsInstalledObserver(t *testing.T) {
+	t.Setenv("BENCHMARK_DELIVERY_MODE", "confirm")
+	t.Setenv("BENCHMARK_KAFKA_ACKS", "1")
+	t.Setenv("BENCHMARK_KAFKA_RETRIES", "0")
+	t.Setenv("BENCHMARK_CONFORMANCE", "0")
+	t.Setenv("BENCHMARK_GO_KAFKA_DIAGNOSTICS", "1")
+	if err := kafka.InitKafkaProducer("unused:9092"); err != nil {
+		t.Fatal(err)
+	}
+	p := kafka.CurrentPipeline()
+	t.Cleanup(func() {
+		if err := p.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Setenv("BENCHMARK_GO_KAFKA_DIAGNOSTICS", "0")
+	info := runtimeSnapshot(handlers.NewReceiver(p, kafka.Topic()), "controlled")
+	if info["telemetry"].(map[string]any)["kafka_diagnostics"] != true {
+		t.Fatal("runtime must reflect the installed writer even if the environment changes")
 	}
 }
 

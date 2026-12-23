@@ -75,6 +75,7 @@ type State struct {
 	HTTPTimeoutMS       int64             `json:"http_outcome_timeout_ms"`
 	DrainTimeoutMS      int64             `json:"drain_timeout_ms"`
 	SDKBatchMaxRecords  int               `json:"sdk_batch_max_records,omitempty"`
+	KafkaDiagnostics    *producerStats    `json:"kafka_diagnostics,omitempty"`
 }
 
 type Pipeline struct {
@@ -96,6 +97,7 @@ type Pipeline struct {
 	shutdownWaitFailed bool // guarded by mu; a returned wait timeout stays failed
 	intakeClosedAt     time.Time
 	conformance        *Conformance // Nil normally; no fault ledger allocated.
+	diagnostics        *diagnosticWriter
 }
 
 type Candidate struct {
@@ -295,6 +297,9 @@ func (p *Pipeline) Snapshot() State {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.state
+	if p.diagnostics != nil {
+		s.KafkaDiagnostics = p.diagnostics.snapshot()
+	}
 	s.Limits = p.limits
 	s.DeliveryMode = p.mode
 	s.HTTPTimeoutMS = p.limits.HTTPTimeout.Milliseconds()

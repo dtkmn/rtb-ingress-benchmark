@@ -131,7 +131,8 @@ Native heap limits reach the executable through explicit `-Xmx`/`-Xms` arguments
 
 `python3 -m scripts.lib.run_conformance_gate --build` runs the shared raw-input/record corpus,
 healthy broker observations, runtime readback, final drains and opt-in fault
-schedules against all eight images and all modes. It uses an isolated owned
+schedules against the eight default images in all modes. Select the local C + H2O
+image separately with `--services c-h2o-receiver`. The gate uses an isolated owned
 Compose project and removes its containers/network/broker volume on completion.
 HTTP-only checks run before its broker starts. The fault profile uses one serving
 worker, the default 1,024-record/16-MiB/128-preparation bounds and actual 30-second
@@ -380,6 +381,40 @@ Use the [traffic surge benchmark](../QUICKSTART.md#performance-testing) to compa
 - Warm each receiver twice for 10 seconds at 3,000/s on the same process. Retain initial conditioning misses in `*-condition.json`. The second warm-up must achieve 2,970–3,030 requests/s for 9.9–10.1 seconds with full acceptance and no warnings or reported drops. Exclude both warm-ups from measured work.
 - Run three measurements per receiver. Require peak and final starts within 1% of target, valid timing, full acceptance, zero measured drops and successful delivery and drain. Preserve failed windows. Report latency before, during and after the surge. Passing the workload establishes neither a latency guarantee nor a capacity limit.
 - Use a fresh Kafka topic. The runner checks that the initial log end is zero and that the final offset matches successful producer completions, including warm-ups. This checks aggregate volume only.
+
+## Sustained load
+
+The [local sustained campaign](../README.md#sustained-load-at-5-ms-p99) runs k6, a warmed receiver and Kafka on a single host. The [experimental AWS campaign](AWS_SUSTAINED.md) runs k6 on a separate host. Both test the seven `strict-1` receivers individually. These are Quarkus JVM, Quarkus Native, Go, Rust, Python FastAPI, Spring WebFlux and Node.js Fastify. Spring MVC with virtual threads is outside this profile.
+
+Both campaigns use the [surge benchmark's](#traffic-surge-benchmark) unfiltered payload and Kafka settings, with 400 fixed k6 virtual users. Each receiver has 2 CPUs and 768 MiB. Kafka has 2 CPUs and 1 GiB. Confirm mode waits for the leader acknowledgement with one partition and one producer lane. The runner requests 0 ms linger and a 131,072-byte batch. Check each client's effective settings, particularly Go's 1 ns minimum and KafkaJS's lack of both controls. Keep the checkout unchanged throughout the campaign.
+
+The optional local `--h2o-only` and [AWS `--run-h2o-only`](AWS_SUSTAINED.md#run-c--h2o-only) trials apply these controls and scoring rules to C with one H2O event loop and one librdkafka producer. Both use port 8079. AWS also binds the receiver to the private target address for k6. Each produces a separate report covering C + H2O alone.
+
+**Schedule.** Run each receiver once in the order above. Schedule independent arrivals at **8,000 requests/s for three minutes** per receiver. The seven measured windows total 21 minutes. Calibration and warm-ups bring scheduled traffic to 31 minutes 30 seconds locally and 32 minutes 40 seconds on AWS. Allow additional time for setup, builds, conformance, drain and cleanup.
+
+Before each measurement, warm the counting responder for 10 seconds at 3,000 requests/s, then check k6 for one minute at 10,000 requests/s. The independent count must agree and the minute must pass. Local trials calibrate over loopback before conformance checks. AWS runs an initial 70-second route check before any builds and recalibrates over the private route after each receiver's conformance checks.
+
+Start a fresh broker and receiver, check the actual image and runtime controls, then condition and warm the process twice for 10 seconds at 3,000 requests/s as in the surge test. Only the second warm-up must qualify. Exclude both from measured latency.
+
+**Scoring.** Group requests by their start time in consecutive 60-second intervals. Include late completions in their original minute. Each minute must have p99 HTTP duration ≤ 5 ms, starts within 1% of schedule and activity within 600 ms of both ends. Require HTTP 200 for every request, zero dropped or unfinished iterations, reconciled admissions, Kafka completions and log offsets, successful drain and no container restarts. A single slow minute fails the trial even when the overall p99 passes.
+
+**Outcomes.** A qualified trial that meets the target earns `PASS`. A qualified miss earns `FAIL`. Both let the next receiver proceed. A `COMPLETE` campaign has a score for every scheduled receiver, including any failures. This comparison describes the observed load on each setup. One pass cannot establish capacity, failure order or repeatability.
+
+Dropped starts leave a trial unscored. The campaign can record `RECEIVER_HOLD` and continue to the next receiver's calibration even if a minute falls below 475,200 starts. Add up the shortfalls below that floor across all three minutes. The reported drops must cover that sum, and starts plus drops must be within 1% of the full schedule. Each minute must still meet the timing checks and stay at or below 484,800 starts.
+
+Continuation also requires a documented k6 threshold exit, HTTP 200 for every start and successful calibration, delivery, resource and cleanup checks. The drop count alone cannot identify the cause. If all scheduled trials finish and any receiver has `RECEIVER_HOLD`, the campaign reports `PARTIAL` and exits nonzero.
+
+Shared or ambiguous failures stop the campaign with `HOLD`. Earlier outcomes are retained and later receivers are marked `NOT_RUN`. Examples include unreliable timing, failed calibration, missing evidence, unsettled delivery and unhealthy containers. The same applies if Kafka averages at least 1.8 CPUs, reaches 95% of its memory budget in a sample or reports throttling for at least 1% of the requested duration. Check the affected trial's `matrix.log` before retrying.
+
+**Reading the output.** By default, each local campaign gets a new private directory under `~/.local/state/rtb-ingress-benchmark`. Set `OUT_DIR` to another parent outside the checkout if needed. `campaign.json` records the schedule, observations and per-receiver outcomes. Per-trial `runs.csv` and `trial.json` use CPU counters through settlement and report receiver and Kafka memory separately. The first, last, average and highest Docker samples describe the measured window through settlement. Short spikes can escape sampling. These values cover the whole container and cannot identify JVM heap usage or GC pauses. The runner does not add results to the published dashboard.
+
+### Local Go producer diagnostics
+
+Use `python3 -m scripts.go_kafka_diagnostic --check` to validate the two configurations without starting traffic. On a quiet local host, use `python3 -m scripts.go_kafka_diagnostic --run` to compare Kafka confirmation at 10,000 requests/s. The four three-minute trials request 0, 1, 1 and 0 ms linger in that order. Go maps zero to 1 ns. Both settings keep the 100-record cap, 128 KiB batch limit, 400 fixed VUs and 5 ms HTTP p99 requirement in every minute. Each trial uses the sustained calibration, warm-up and delivery checks.
+
+Open the printed `comparison.json` to compare each pair. Positive throughput differences favour 1 ms. Negative p99 differences mean lower latency with 1 ms. A failed minute stays visible even if the second trial passes. A `HOLD` stops the sequence and withholds paired differences.
+
+The `producer` measurements exclude warm-up. `batch_records.histogram[n]` counts acknowledged batches containing exactly `n` records. `queue_us` measures each record from entry into the writer until its produce request starts, including metadata lookup, batching and scheduling. `ack_us` measures each batch's transport round trip through the broker response. Timing p99 values are histogram upper bounds. A null bound means the percentile exceeded the last bucket. These instrumented trials measure the effect of linger at one offered rate and cannot establish maximum throughput.
 
 ## Execution Rules
 

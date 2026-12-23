@@ -1,0 +1,5 @@
+# Apply after the image conformance gate, only for Go producer diagnostics.
+services:
+  go-receiver:
+    environment:
+      BENCHMARK_GO_KAFKA_DIAGNOSTICS: "1"

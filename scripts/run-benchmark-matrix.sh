@@ -4,6 +4,17 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# The sustained campaign schedules fresh single-receiver trials. Its public
+# entry point keeps the standard matrix and the fixed Level 4 schedule intact.
+if [[ "${BENCHMARK_WORKLOAD:-}" == sustained ]]; then
+  case "${BENCHMARK_VALIDATE_ONLY:-0}" in
+    0) exec python3 -m scripts.sustained --run ;;
+    1) exec python3 -m scripts.sustained --check ;;
+    *) echo "BENCHMARK_VALIDATE_ONLY must be 0 or 1" >&2; exit 2 ;;
+  esac
+fi
+unset SUSTAINED_MINUTES
+
 ALL_SERVICES=(quarkus-receiver quarkus-receiver-native go-receiver rust-receiver python-receiver spring-receiver spring-virtual-receiver node-receiver)
 
 fail_guardrail() {
@@ -112,15 +123,33 @@ WARMUP_DURATION="${WARMUP_DURATION:-10s}"
 RATE="${RATE:-0}"
 TRAFFIC_RATES="${TRAFFIC_RATES:-}"
 BENCHMARK_WORKLOAD="${BENCHMARK_WORKLOAD:-standard}"
+sustained_trial=false
 case "$BENCHMARK_WORKLOAD" in
   standard) ;;
+  sustained-trial|go-kafka-trial)
+    sustained_trial=true
+    # validate_service_set checks strict-1 eligibility for every workload.
+    [[ "${#SERVICES[@]}" == 1 && "$REPEATS" == 1 &&
+       "${DURATION:-}" == 3m && -z "${VUS:-}$TRAFFIC_RATES" &&
+       "${COMPOSE_PROJECT_NAME:-}" =~ ^rtb-sustained-[a-f0-9]{24}$ ]] ||
+      fail_guardrail "Use BENCHMARK_WORKLOAD=sustained to schedule isolated trials"
+    export PREALLOCATED_VUS="${PREALLOCATED_VUS:-400}" MAX_VUS="${MAX_VUS:-400}"
+    export K6_NO_USAGE_REPORT=true
+    BENCHMARK_KAFKA_LINGER_MS="${BENCHMARK_KAFKA_LINGER_MS:-0}"
+    if [[ "$BENCHMARK_WORKLOAD" == go-kafka-trial ]]; then
+      [[ "${SERVICES[0]}" == go-receiver && "$RATE" == 10000 && "$BENCHMARK_KAFKA_LINGER_MS" =~ ^[01]$ ]] ||
+        fail_guardrail "Go diagnostics require only go-receiver at 10000/s for 3m with 0 or 1 ms linger"
+    elif [[ "$RATE" != 8000 ]]; then
+      fail_guardrail "Sustained comparisons require 8000/s for 3m"
+    fi
+    ;;
   level4)
     level4_rates=3000,3000,3000,4500,3000,3000
     TRAFFIC_RATES="${TRAFFIC_RATES:-$level4_rates}"
     BENCHMARK_KAFKA_LINGER_MS="${BENCHMARK_KAFKA_LINGER_MS:-0}"
     export K6_NO_USAGE_REPORT=true
     ;;
-  *) fail_guardrail "Unknown BENCHMARK_WORKLOAD=$BENCHMARK_WORKLOAD; expected standard or level4" ;;
+  *) fail_guardrail "Unknown BENCHMARK_WORKLOAD=$BENCHMARK_WORKLOAD; expected standard, level4 or sustained" ;;
 esac
 warmup_rate="$RATE"
 if [[ -n "$TRAFFIC_RATES" ]]; then
@@ -138,6 +167,9 @@ if [[ -n "$TRAFFIC_RATES" ]]; then
   export MAX_VUS="${MAX_VUS:-$PREALLOCATED_VUS}"
   [[ "$PREALLOCATED_VUS" =~ ^[1-9][0-9]{0,8}$ && "$MAX_VUS" =~ ^[1-9][0-9]{0,8}$ && "$MAX_VUS" -ge "$PREALLOCATED_VUS" ]] \
     || fail_guardrail "Require positive integer PREALLOCATED_VUS <= MAX_VUS"
+elif [[ "$sustained_trial" == true ]]; then
+  VUS=""
+  warmup_rate=3000
 else
   DURATION="${DURATION:-30s}"
   VUS="${VUS:-100}"
@@ -247,7 +279,10 @@ validate_service_set() {
 
   local service
   for service in "${SERVICES[@]}"; do
-    if ! contains_service "$service" "${ALL_SERVICES[@]}"; then
+    if [[ "$service" == c-h2o-receiver ]]; then
+      [[ "$BENCHMARK_WORKLOAD" == sustained-trial ]] ||
+        fail_guardrail "C + H2O requires an isolated sustained trial"
+    elif ! contains_service "$service" "${ALL_SERVICES[@]}"; then
       fail_guardrail "Unknown service in BENCHMARK_SERVICES: $service"
     fi
 
@@ -302,28 +337,58 @@ validate_service_set
 validate_profile
 generator_bin=k6
 remote_generator=false
+remote_script=k6/remote.py
+aws_sustained=false
+if [[ -n "${BENCHMARK_AWS_SUSTAINED+x}${BENCHMARK_AWS_GO_DIAGNOSTIC+x}${BENCHMARK_AWS_H2O_ONLY+x}" ]]; then
+  [[ "$sustained_trial" == true && "${BENCHMARK_AWS_SUSTAINED:-}" == 1 &&
+     -n "${BENCHMARK_K6_HOST:-}" && -n "${BENCHMARK_TARGET_IP:-}" ]] ||
+    fail_guardrail "Use the separate AWS sustained launcher with two private hosts"
+  aws_profile=aws-sustained
+  if [[ "${SERVICES[0]}" == c-h2o-receiver ]]; then
+    require_value BENCHMARK_AWS_H2O_ONLY "${BENCHMARK_AWS_H2O_ONLY:-}" 1 "the AWS C + H2O trial"
+  elif [[ -n "${BENCHMARK_AWS_H2O_ONLY+x}" ]]; then
+    fail_guardrail "The AWS C + H2O mode requires only c-h2o-receiver"
+  fi
+  if [[ "$BENCHMARK_WORKLOAD" == go-kafka-trial ]]; then
+    require_value BENCHMARK_AWS_GO_DIAGNOSTIC "${BENCHMARK_AWS_GO_DIAGNOSTIC:-}" 1 "the AWS Go diagnostic"
+    aws_profile=aws-go-diagnostic
+  elif [[ -n "${BENCHMARK_AWS_GO_DIAGNOSTIC+x}" ]]; then
+    fail_guardrail "The AWS Go diagnostic cannot run as an ordinary sustained trial"
+  fi
+  aws_sustained=true
+  remote_script=k6/remote_sustained.py
+fi
 if [[ -n "${BENCHMARK_K6_HOST+x}${BENCHMARK_TARGET_IP+x}" ]]; then
-  require_value BENCHMARK_WORKLOAD "$BENCHMARK_WORKLOAD" level4 "a separate k6 generator"
+  if [[ "$aws_sustained" != true ]]; then
+    require_value BENCHMARK_WORKLOAD "$BENCHMARK_WORKLOAD" level4 "a separate k6 generator"
+  fi
   command -v ssh >/dev/null || fail_guardrail "ssh is required on the benchmark host"
   remote_generator=true
 fi
-if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
-  require_value BENCHMARK_PRESET "$BENCHMARK_PRESET" strict-1 level4
-  require_value BENCHMARK_DELIVERY_MODE "$DELIVERY_MODE" confirm level4
-  require_value BENCHMARK_KAFKA_LINGER_MS "$BENCHMARK_KAFKA_LINGER_MS" 0 level4
-  require_value BENCHMARK_KAFKA_BATCH_BYTES "$BENCHMARK_KAFKA_BATCH_BYTES" 131072 level4
-  require_value TRAFFIC_RATES "$TRAFFIC_RATES" "$level4_rates" level4
-  require_value WARMUP_DURATION "$WARMUP_DURATION" 10s level4
-  require_value PREALLOCATED_VUS "$PREALLOCATED_VUS" 400 level4
-  require_value MAX_VUS "$MAX_VUS" 400 level4
-  require_value BENCHMARK_RECEIVER_CPUS "${BENCHMARK_RECEIVER_CPUS:-2.0}" 2.0 level4
-  require_value BENCHMARK_RECEIVER_MEMORY "${BENCHMARK_RECEIVER_MEMORY:-768m}" 768m level4
-  require_value BENCHMARK_KAFKA_CPUS "${BENCHMARK_KAFKA_CPUS:-2.0}" 2.0 level4
-  require_value BENCHMARK_KAFKA_MEMORY "${BENCHMARK_KAFKA_MEMORY:-1g}" 1g level4
-  command -v node >/dev/null || fail_guardrail "Level 4 calibration requires Node.js"
+controlled_workload() {
+  [[ "$BENCHMARK_WORKLOAD" == level4 || "$sustained_trial" == true ]]
+}
+if controlled_workload; then
+  require_value BENCHMARK_PRESET "$BENCHMARK_PRESET" strict-1 "$BENCHMARK_WORKLOAD"
+  require_value BENCHMARK_DELIVERY_MODE "$DELIVERY_MODE" confirm "$BENCHMARK_WORKLOAD"
+  if [[ "$BENCHMARK_WORKLOAD" != go-kafka-trial ]]; then
+    require_value BENCHMARK_KAFKA_LINGER_MS "$BENCHMARK_KAFKA_LINGER_MS" 0 "$BENCHMARK_WORKLOAD"
+  fi
+  require_value BENCHMARK_KAFKA_BATCH_BYTES "$BENCHMARK_KAFKA_BATCH_BYTES" 131072 "$BENCHMARK_WORKLOAD"
+  if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+    require_value TRAFFIC_RATES "$TRAFFIC_RATES" "$level4_rates" level4
+  fi
+  require_value WARMUP_DURATION "$WARMUP_DURATION" 10s "$BENCHMARK_WORKLOAD"
+  require_value PREALLOCATED_VUS "$PREALLOCATED_VUS" 400 "$BENCHMARK_WORKLOAD"
+  require_value MAX_VUS "$MAX_VUS" 400 "$BENCHMARK_WORKLOAD"
+  require_value BENCHMARK_RECEIVER_CPUS "${BENCHMARK_RECEIVER_CPUS:-2.0}" 2.0 "$BENCHMARK_WORKLOAD"
+  require_value BENCHMARK_RECEIVER_MEMORY "${BENCHMARK_RECEIVER_MEMORY:-768m}" 768m "$BENCHMARK_WORKLOAD"
+  require_value BENCHMARK_KAFKA_CPUS "${BENCHMARK_KAFKA_CPUS:-2.0}" 2.0 "$BENCHMARK_WORKLOAD"
+  require_value BENCHMARK_KAFKA_MEMORY "${BENCHMARK_KAFKA_MEMORY:-1g}" 1g "$BENCHMARK_WORKLOAD"
+  command -v node >/dev/null || fail_guardrail "Calibration requires Node.js"
   generator_bin="$(node k6/calibrate.mjs --print-generator)" || fail_guardrail "Could not select the calibration executable"
   if [[ "$remote_generator" == true ]]; then
-    "$generator_bin" k6/remote.py --check || fail_guardrail "Set BENCHMARK_K6_HOST and BENCHMARK_TARGET_IP to distinct private IPv4 addresses"
+    "$generator_bin" "$remote_script" --check || fail_guardrail "Set BENCHMARK_K6_HOST and BENCHMARK_TARGET_IP to distinct private IPv4 addresses"
   else
     # Keep the same approved k6 selection if another installation appears before calibration.
     export BENCHMARK_K6_BIN="$generator_bin"
@@ -353,7 +418,7 @@ run_k6() {
   local summary="$1"
   shift
   if [[ "$remote_generator" == true ]]; then
-    "$generator_bin" k6/remote.py "${BASE_URL##*:}" "$summary"
+    "$generator_bin" "$remote_script" "${BASE_URL##*:}" "$summary"
   else
     env -u GOMAXPROCS "$generator_bin" run "$@" --summary-export "$summary" k6/load-test.js
   fi
@@ -379,6 +444,10 @@ use_benchmark_compose() {
     done
   fi
   export COMPOSE_FILE="$files${separator}docker-compose.benchmark.yml"
+  if [[ "$BENCHMARK_WORKLOAD" == go-kafka-trial ]]; then
+    # Only the measured Go process gets the observer. Leave the gate's fault profiles untouched.
+    export COMPOSE_FILE="$COMPOSE_FILE${separator}scripts/lib/go-kafka-diagnostic.yml"
+  fi
 }
 
 gate_args=(--services "${SERVICES[@]}")
@@ -392,6 +461,10 @@ fi
 if [[ "$BENCHMARK_VALIDATE_ONLY" == "1" ]]; then
   use_benchmark_compose
   python3 -m scripts.lib.run_conformance_gate --check-inputs "${gate_args[@]}"
+  if [[ "$sustained_trial" == true && "$remote_generator" == false ]]; then
+    "$generator_bin" inspect --execution-requirements -e "SUSTAINED_MINUTES=${DURATION%m}" \
+      -e "RATE=$RATE" -e "DURATION=$DURATION" -e PREALLOCATED_VUS=400 -e MAX_VUS=400 k6/load-test.js >/dev/null
+  fi
   if [[ -n "$TRAFFIC_RATES" ]]; then
     echo "Variable traffic: $TRAFFIC_RATES req/s over $DURATION, VUs $PREALLOCATED_VUS to $MAX_VUS"
   fi
@@ -521,7 +594,7 @@ validate_kafka_topic_guardrails() {
   require_value "Kafka topic $BENCHMARK_KAFKA_TOPIC partition count" "$actual_partitions" "$BENCHMARK_KAFKA_TOPIC_PARTITIONS" "effective topic configuration must match the declared profile"
 }
 
-check_level4_offsets() {
+check_kafka_offsets() {
   node scripts/lib/read-kafka-records.mjs --bootstrap localhost:9092 --topic "$BENCHMARK_KAFKA_TOPIC" \
     --offsets-only true --count "$1" --output "$OUT_DIR/kafka-offsets-$2.json"
 }
@@ -532,6 +605,7 @@ service_url() {
     quarkus-receiver-native) echo "http://localhost:8071" ;;
     go-receiver) echo "http://localhost:8072" ;;
     rust-receiver) echo "http://localhost:8073" ;;
+    c-h2o-receiver) echo "http://localhost:8079" ;;
     python-receiver) echo "http://localhost:8075" ;;
     spring-receiver) echo "http://localhost:8076" ;;
     spring-virtual-receiver) echo "http://localhost:8078" ;;
@@ -592,8 +666,12 @@ try:
         raise ValueError(f"actual timed container image {actual} differs from approved image {expected}")
     env = inspected[0]["Config"]["Env"]
     keys = ["BENCHMARK_DELIVERY_MODE", "BENCHMARK_KAFKA_ACKS"]
-    if os.environ.get("BENCHMARK_WORKLOAD") == "level4":
+    if os.environ.get("BENCHMARK_WORKLOAD") in ("level4", "sustained-trial", "go-kafka-trial"):
         keys.extend(["BENCHMARK_KAFKA_LINGER_MS", "BENCHMARK_KAFKA_BATCH_BYTES"])
+    if service == "go-receiver":
+        observed = "BENCHMARK_GO_KAFKA_DIAGNOSTICS=1" in env
+        if observed != (os.environ.get("BENCHMARK_WORKLOAD") == "go-kafka-trial"):
+            raise ValueError("Go producer diagnostics differ from the selected workload")
     for key in keys:
         if key == "BENCHMARK_KAFKA_ACKS" and os.environ["BENCHMARK_DELIVERY_MODE"] == "http-only":
             continue
@@ -745,6 +823,14 @@ preallocated_vus=$PREALLOCATED_VUS
 max_vus=$MAX_VUS
 EOF
 fi
+sustained_calibration() {
+  local calibration="$OUT_DIR/calibration" calibration_rate=$(( (5 * RATE + 3) / 4 ))
+  mkdir "$calibration"
+  env -u GOMAXPROCS SUSTAINED_MINUTES=1 DURATION=1m RATE="$calibration_rate" \
+    TRAFFIC_RATES="" node k6/calibrate.mjs "$calibration"
+  python3 -m scripts.sustained --calibration "$calibration" "$calibration_rate"
+}
+
 if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
   printf 'workload=level4\nwarmup_count=2\n' >>"$OUT_DIR/run-meta.txt"
   if [[ "$remote_generator" == true ]]; then
@@ -760,6 +846,14 @@ if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
   printf 'services=calibration\nrepeats=1\ndelivery_mode=http-only\nkafka_enabled=false\nwarmup_count=1\n' >>"$calibration/run-meta.txt"
   env -u GOMAXPROCS TRAFFIC_RATES="$TRAFFIC_RATES" node k6/calibrate.mjs "$calibration"
   python3 scripts/collate-benchmark-results.py --calibration "$calibration"
+elif [[ "$sustained_trial" == true ]]; then
+  printf 'workload=%s\nwarmup_count=2\nwarmup_rate=3000\npreallocated_vus=400\nmax_vus=400\np99_ms=5\n' "${BENCHMARK_WORKLOAD%-trial}" >>"$OUT_DIR/run-meta.txt"
+  if [[ "$aws_sustained" == true ]]; then
+    printf 'generator=external\nprofile=%s\n' "$aws_profile" >>"$OUT_DIR/run-meta.txt"
+    [[ "$GIT_DIRTY" == false ]] || fail_guardrail "AWS sustained trials require a clean revision"
+  else
+    sustained_calibration
+  fi
 fi
 
 if ! python3 -m scripts.lib.run_conformance_gate "${gate_args[@]}"; then
@@ -769,6 +863,14 @@ if ! python3 -m scripts.lib.run_conformance_gate "${gate_args[@]}"; then
   fail_guardrail "required built-image conformance failed; timed work has not started; see $OUT_DIR/conformance"
 fi
 
+# Keep the conformance gate on loopback. Qualify the private route after builds.
+if [[ "$aws_sustained" == true ]]; then
+  sustained_calibration
+  port="$(service_url "${SERVICES[0]}")"
+  printf 'services:\n  %s:\n    ports: ["%s:%s:8080"]\n' \
+    "${SERVICES[0]}" "$BENCHMARK_TARGET_IP" "${port##*:}" >"$OUT_DIR/private.yml"
+  export COMPOSE_FILE="docker-compose.yml:$OUT_DIR/private.yml"
+fi
 use_benchmark_compose
 trap cleanup EXIT
 if benchmark_uses_kafka; then
@@ -780,11 +882,11 @@ if benchmark_uses_kafka; then
   apply_cpuset_if_requested kafka "$BENCHMARK_KAFKA_CPUSET"
   capture_container_inspect kafka
   kafka_container_id="$(container_id_for kafka)"
-  if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+  if controlled_workload; then
     # Compose overrides can differ from the shell settings checked above.
     kafka_limits="$(docker inspect --format '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$kafka_container_id")"
-    [[ "$kafka_limits" == '2000000000 1073741824' ]] || fail_guardrail "Level 4 requires Kafka at 2 CPUs and 1 GiB"
-    check_level4_offsets 0 before
+    [[ "$kafka_limits" == '2000000000 1073741824' ]] || fail_guardrail "$BENCHMARK_WORKLOAD requires Kafka at 2 CPUs and 1 GiB"
+    check_kafka_offsets 0 before
     kafka_started_at="$(docker inspect --format '{{.State.StartedAt}}' "$kafka_container_id")"
   fi
 fi
@@ -798,6 +900,9 @@ for service in "${SERVICES[@]}"; do
   wait_for_receiver_ready "$service" "$base_url"
   apply_cpuset_if_requested "$service" "$BENCHMARK_RECEIVER_CPUSET"
   capture_container_inspect "$service"
+  if [[ "$aws_sustained" == true ]]; then
+    python3 -m scripts.aws_sustained --check-bindings "${base_url##*:}" < "$OUT_DIR/$service-container-inspect.json"
+  fi
   validate_conformance_image_binding "$service"
   case "$service" in
     node-receiver|python-receiver) process_workers="$HTTP_SERVER_WORKERS" ;;
@@ -808,12 +913,12 @@ for service in "${SERVICES[@]}"; do
   receiver_started_at="$(docker inspect --format '{{.State.StartedAt}}' "$receiver_container_id")"
   curl --fail --silent --show-error --max-time 5 "$base_url/benchmark/state" >"$OUT_DIR/$service-initial-routed-state.json"
 
-  # Level 4 keeps cold-start misses visible and qualifies the second window.
+  # Keep cold-start misses visible and qualify the second window.
   # Both warm-ups and every measurement use this same receiver process.
   if [[ "$WARMUP_DURATION" != "0s" ]]; then
     warmups=(warmup)
     warmup_options=(--quiet)
-    if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+    if controlled_workload; then
       warmups=(condition warmup)
       warmup_options=(--address '')
     fi
@@ -826,8 +931,11 @@ for service in "${SERVICES[@]}"; do
       if (( status != 0 && status != 99 )); then cat "$prefix.log" >&2; exit "$status"; fi
       if [[ "$step" == condition ]]; then
         capture_settled "$prefix-settled.json"
-      elif [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+      elif controlled_workload; then
         if (( status != 0 )) || grep -Eq 'level=(warning|error)|[1-9][0-9]* interrupted iterations' "$prefix.log"; then
+          if [[ "$sustained_trial" == true ]]; then
+            fail_guardrail "Qualifying warm-up failed. See $prefix.log"
+          fi
           echo "$service qualifying warm-up missed its target. See $prefix.log" >&2
           threshold_status=99
         fi
@@ -835,6 +943,10 @@ for service in "${SERVICES[@]}"; do
     done
   fi
   capture_settled "$OUT_DIR/$service-run-00-settled.json"
+  if [[ "$sustained_trial" == true ]]; then
+    python3 scripts/collate-benchmark-results.py --check-warmup "$OUT_DIR"
+    export SUSTAINED_MINUTES="${DURATION%m}"
+  fi
 
   for ((run=1; run<=REPEATS; ++run)); do
     run_id="$(printf '%02d' "$run")"
@@ -848,16 +960,17 @@ for service in "${SERVICES[@]}"; do
     capture_cpu "$receiver_container_id" "$prefix-receiver-start.json"
 
     status=0
+    measured_status=0
     BASE_URL="$base_url" DURATION="$DURATION" VUS="$VUS" RATE="$RATE" TRAFFIC_RATES="$TRAFFIC_RATES" \
       LMT_PERCENT="$LMT_PERCENT" BLOCKED_IP_PERCENT="$BLOCKED_IP_PERCENT" \
       run_k6 "$prefix-summary.json" 2>&1 \
-      | tee "$prefix.txt" || status=$?
+      | tee "$prefix.txt" || status=$? measured_status=${PIPESTATUS[0]}
 
-    if [[ "$BENCHMARK_WORKLOAD" == level4 ]] && grep -Eq 'level=(warning|error)|[1-9][0-9]* interrupted iterations' "$prefix.txt"; then
+    if controlled_workload && grep -Eq 'level=(warning|error)|[1-9][0-9]* interrupted iterations' "$prefix.txt"; then
       threshold_status=99
     fi
     # k6 finished but thresholds failed. Keep the recovery data and fail after collation.
-    if [[ -n "$TRAFFIC_RATES" && "$status" == 99 ]]; then
+    if [[ "$status" == 99 && ( -n "$TRAFFIC_RATES" || "$sustained_trial" == true ) ]]; then
       threshold_status=$status
       status=0
     fi
@@ -874,10 +987,16 @@ for service in "${SERVICES[@]}"; do
     fi
   done
 
-  if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+  if controlled_workload; then
     [[ "$(docker inspect --format '{{.State.StartedAt}}' "$receiver_container_id")" == "$receiver_started_at" &&
        "$(docker inspect --format '{{.State.StartedAt}}' "$kafka_container_id")" == "$kafka_started_at" ]] ||
-      fail_guardrail "$service or Kafka restarted during Level 4"
+      fail_guardrail "$service or Kafka restarted during $BENCHMARK_WORKLOAD"
+    if [[ "$sustained_trial" == true ]]; then
+      for id in "$receiver_container_id" "$kafka_container_id"; do
+        [[ "$(docker inspect --format '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$id")" == 'true false 0' ]] ||
+          fail_guardrail "Unhealthy container or restart during sustained trial"
+      done
+    fi
   fi
   docker compose stop "$service" >/dev/null
   docker compose logs --no-color --since "$receiver_started_at" "$service" >"$OUT_DIR/$service-drain.log"
@@ -889,7 +1008,7 @@ done
 
 if benchmark_uses_kafka; then
   kafka_admin kafka-broker-api-versions --bootstrap-server localhost:9092 >"$OUT_DIR/kafka-broker-after.txt"
-  if [[ "$BENCHMARK_WORKLOAD" == level4 ]]; then
+  if controlled_workload; then
     delivered="$(python3 - "$OUT_DIR" "${SERVICES[@]}" <<'PY'
 import json, sys
 from pathlib import Path
@@ -897,14 +1016,24 @@ print(sum(json.loads((Path(sys.argv[1]) / f"{s}-drain.json").read_text())["aggre
           for s in sys.argv[2:]))
 PY
 )"
-    check_level4_offsets "$delivered" after
+    check_kafka_offsets "$delivered" after
   fi
 fi
 
 python3 scripts/collate-benchmark-results.py "$OUT_DIR"
 
 if (( threshold_status != 0 )); then
-  echo "Variable traffic missed k6 thresholds. Inspect $OUT_DIR/traffic.csv" >&2
+  # A sustained trial has one measured window. Only mark its actual k6 threshold
+  # exit after drain, offsets and telemetry passed, with no unrelated log issues.
+  if [[ "$BENCHMARK_WORKLOAD" == sustained-trial && "$measured_status" == 99 ]] &&
+      awk -v drops="thresholds on metrics 'dropped_iterations' have been crossed" '
+        /[1-9][0-9]* interrupted iterations/ { exit 1 }
+        /level=warning/ && !/level=warning msg="Insufficient VUs[,"]/ { exit 1 }
+        /level=error/ && !index($0, drops) { exit 1 }
+      ' "$prefix.txt"; then
+    printf '%s\n' "$measured_status" >"$prefix-matrix.exit"
+  fi
+  echo "Traffic missed k6 thresholds. Inspect $OUT_DIR" >&2
   exit "$threshold_status"
 fi
 echo "Benchmark results written to $OUT_DIR"

@@ -31,6 +31,7 @@
         </a>
         <nav aria-label="Primary">
           <a href="../index.html">Dashboard</a>
+          <a href="../sustained/index.html">Sustained</a>
           <a href="../history/index.html">History</a>
           <a href="../methodology/index.html" aria-current="page">Methodology</a>
         </nav>
@@ -41,15 +42,15 @@
     <main class="wrap" id="main">
       <section class="intro">
         <h1>Benchmark methodology</h1>
-        <p>The traffic surge benchmark measures how latency changes as traffic rises and returns to baseline. The historical rankings show how much work each receiver completes at fixed concurrency.</p>
+        <p>The traffic surge benchmark measures latency and recovery as traffic rises and falls. The <a href="../sustained/index.html">sustained benchmark</a> checks p99 at a steady 8,000 requests/s. The historical rankings measure throughput at fixed concurrency.</p>
         <div class="actions">
-          <a class="button external" href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/docs/AWS_LEVEL4.md">Run on AWS</a>
-          <a class="external" href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/QUICKSTART.md#performance-testing">Run locally</a>
+          <a class="button external" href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/docs/AWS_LEVEL4.md">Surge on AWS</a>
+          <a class="external" href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/QUICKSTART.md#performance-testing">Local setup</a>
         </div>
       </section>
 
       <article>
-        <h2>Traffic schedule</h2>
+        <h2>Traffic surge schedule</h2>
         <div>
           <p>k6 starts requests on a schedule, independently of when earlier requests finish. Every receiver sees the same target over 90 seconds. The chart shows that schedule. Actual starts and response times come from the run.</p>
           <dl class="phases">
@@ -65,7 +66,7 @@
         </div>
       </article>
       <article>
-        <h2>What stays fixed</h2>
+        <h2>Surge controls</h2>
         <div>
           <p>After calibration and image checks, each of the seven receivers gets two ten-second warm-ups and three measurements. The AWS setup runs k6 on a separate host so it does not compete with Kafka or the receiver for CPU.</p>
           <p>The surge benchmark uses the strict-1 profile, one Kafka partition and one producer lane. It requests zero linger. Go uses a one-nanosecond minimum and KafkaJS lacks this setting. The <a href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/main/docs/BENCHMARK_CONTRACT.md#traffic-surge-benchmark">benchmark contract</a> covers the controls and acceptance checks.</p>
@@ -74,7 +75,7 @@
       <article>
         <h2>Delivery modes</h2>
         <div>
-          <p><strong>Confirm</strong> waits for the Kafka leader to acknowledge the write before returning success. The traffic surge benchmark uses this mode.</p>
+          <p><strong>Confirm</strong> waits for the Kafka leader to acknowledge the write before returning success. Both surge and sustained benchmarks use this mode.</p>
           <p><strong>HTTP-only</strong> measures HTTP handling, parsing, validation and filtering with Kafka out of the request path.</p>
           <p><strong>Enqueue</strong> returns success once the client accepts the record into its local queue. Delivery can still fail later.</p>
         </div>

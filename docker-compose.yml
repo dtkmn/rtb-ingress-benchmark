@@ -286,7 +286,7 @@ services:
     build:
       context: ./services/rust-receiver
       dockerfile: Dockerfile
-    environment:
+    environment: &librdkafka-environment
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       BENCHMARK_KAFKA_TOPIC: ${BENCHMARK_KAFKA_TOPIC:-bids}
       BENCHMARK_DELIVERY_MODE: ${BENCHMARK_DELIVERY_MODE:-confirm}
@@ -309,12 +309,27 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-    healthcheck:
+    healthcheck: &native-healthcheck
       test: ["CMD", "/app/rust-receiver", "healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 5
       start_period: 5s
+
+  c-h2o-receiver:
+    <<: *benchmark-receiver
+    profiles: [h2o]
+    image: c-h2o-receiver:benchmark-local
+    build: ./services/c-h2o-receiver
+    environment: *librdkafka-environment
+    ports:
+      - "127.0.0.1:8079:8080"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      <<: *native-healthcheck
+      test: ["CMD", "/app/c-h2o-receiver", "healthcheck"]
 
   python-receiver:
     <<: *benchmark-receiver

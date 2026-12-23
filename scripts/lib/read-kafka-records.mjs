@@ -17,24 +17,42 @@ if (!topic || !Number.isSafeInteger(count) || count < 0 || !args['--output']
   throw new Error('Require --topic TOPIC --count N --output FILE, positive integer --timeout-ms and nonnegative integer --retries');
 }
 // Observer retries are separate from the receiver settings under comparison.
-const observerPolicy = { timeout_ms: timeoutMs, retries, initial_retry_time_ms: 100, max_retry_time_ms: 1000, connection_timeout_ms: 5000, request_timeout_ms: 5000, automatic_restart: false };
+const observerPolicy = { timeout_ms: timeoutMs, retries, initial_retry_time_ms: 100, max_retry_time_ms: 1000,
+  connection_timeout_ms: 5000, request_timeout_ms: 5000, automatic_restart: retries > 0,
+  restart_before_first_record_on: 'GROUP_LOAD_IN_PROGRESS' };
 const kafka = new Kafka({ clientId: 'receiver-parity-check', brokers: (args['--bootstrap'] || 'localhost:9392').split(','), logLevel: logLevel.NOTHING,
   connectionTimeout: 5000, requestTimeout: 5000, retry: { retries, initialRetryTime: 100, maxRetryTime: 1000 } });
 const admin = kafka.admin();
 const consumer = kafka.consumer({ groupId: 'receiver-parity-' + randomUUID(), allowAutoTopicCreation: false,
-  retry: { retries, initialRetryTime: 100, maxRetryTime: 1000, restartOnFailure: async () => false } });
+  retry: { retries, initialRetryTime: 100, maxRetryTime: 1000, restartOnFailure } });
 const records = [];
 let timer;
 let consumerStarted = false;
 let cancelled = false;
 let crashEvidence;
+let approvedRestart;
+let coordinatorRestarts = 0;
 let offsets;
 let completed;
 const done = new Promise((resolve) => { completed = resolve; });
 function errorEvidence(error) {
   return error && { name: error.name, message: error.message, type: error.type, code: error.code, retriable: error.retriable, cause: errorEvidence(error.cause) };
 }
+// KafkaJS can fail the initial group join while the coordinator loads. Rejoining
+// after consuming any records could replay them because auto-commit is off.
+async function restartOnFailure(error) {
+  if (cancelled || crashEvidence || records.length || coordinatorRestarts >= retries ||
+      error?.type !== observerPolicy.restart_before_first_record_on || error.code !== 14 || error.retriable !== true) return false;
+  approvedRestart = error;
+  return true;
+}
 consumer.on(consumer.events.CRASH, ({ payload }) => {
+  // KafkaJS emits CRASH even when it schedules a restart. Keep waiting for records.
+  if (payload.restart === true && approvedRestart && payload.error === approvedRestart && !cancelled) {
+    approvedRestart = undefined;
+    coordinatorRestarts++;
+    return;
+  }
   crashEvidence = { crash: errorEvidence(payload.error), restart: payload.restart };
   completed(crashEvidence);
 });
@@ -111,6 +129,7 @@ if (crashEvidence && !failure) {
   failure.consumer_evidence = crashEvidence;
 }
 writeFileSync(args['--output'], JSON.stringify({ topic, expected_records: count, observer_policy: observerPolicy,
+  coordinator_restarts: coordinatorRestarts,
   ...(args['--offsets-only'] === 'true' && { offsets_only: true }),
   broker_offsets: offsets, records, ...(failure ? { error: errorEvidence(failure), consumer_evidence: crashEvidence } : {}) }, null, 2) + '\n');
 if (failure) throw failure;

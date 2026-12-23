@@ -27,12 +27,17 @@ async function startupStep(step) {
   if (scenario === 'delay_' + step) await delay(160);
   trace(step + '.resolved');
 }
-async function crash(listener, restartOnFailure) {
-  const error = new Error('Failed to find group coordinator');
-  error.name = 'KafkaJSGroupCoordinatorNotFound';
-  error.retriable = false;
-  const restart = restartOnFailure ? await restartOnFailure(error) : true;
+async function crash(listener, restartOnFailure, code) {
+  const error = new Error('Failed to join consumer group');
+  if (code) {
+    Object.assign(error, { name: 'KafkaJSProtocolError', code, retriable: true,
+      type: code === 14 ? 'GROUP_LOAD_IN_PROGRESS' : 'GROUP_COORDINATOR_NOT_AVAILABLE' });
+  } else {
+    Object.assign(error, { name: 'KafkaJSGroupCoordinatorNotFound', retriable: false });
+  }
+  const restart = error.retriable && (!restartOnFailure || await restartOnFailure(error));
   listener({ payload: { error, restart } });
+  return restart;
 }
 class Kafka {
   constructor(options) { trace('kafka.construct', { retry: options.retry }); }
@@ -55,7 +60,7 @@ class Kafka {
   }
   consumer(options) {
     trace('consumer.construct', { retries: options.retry?.retries });
-    let listener;
+    let listener, attempts = 0;
     return {
       events: { CRASH: 'consumer.crash' },
       on(event, callback) { trace('consumer.listen', { type: event }); listener = callback; },
@@ -64,9 +69,18 @@ class Kafka {
       async run({ eachMessage }) {
         trace('consumer.run');
         if (scenario === 'startup_crash') { await crash(listener, options.retry?.restartOnFailure); return; }
+        if (scenario === 'loading_always' || (scenario === 'loading_once' && attempts++ === 0)
+            || scenario === 'other_retriable') {
+          if (await crash(listener, options.retry.restartOnFailure, scenario === 'other_retriable' ? 15 : 14)) {
+            // KafkaJS resolves run() before its scheduled restart delivers records.
+            setTimeout(() => this.run({ eachMessage }), 10);
+          }
+          return;
+        }
         if (scenario === 'no_records') return;
         await eachMessage({ topic: 'guard-topic', partition: 0,
           message: { offset: '0', key: Buffer.from([97, 0, 98]), value: Buffer.from('{"unicode":"😀"}') } });
+        if (scenario === 'loading_after_data') await crash(listener, options.retry.restartOnFailure, 14);
         if (scenario === 'extra_record') {
           await eachMessage({ topic: 'guard-topic', partition: 0,
             message: { offset: '1', key: Buffer.from('extra'), value: Buffer.from('{}') } });
@@ -87,7 +101,7 @@ module.exports = { Kafka, logLevel: { NOTHING: 0 } };
 
 
 class KafkaReaderGuardTests(unittest.TestCase):
-    def invoke(self, scenario, *, count=1, timeout_ms=300, prior_output=None, offsets_only=False):
+    def invoke(self, scenario, *, count=1, timeout_ms=300, prior_output=None, offsets_only=False, retries=None):
         node = shutil.which("node")
         if not node:
             self.skipTest("Node.js is required to execute the reader")
@@ -111,6 +125,7 @@ class KafkaReaderGuardTests(unittest.TestCase):
             result = subprocess.run([node, str(script), "--topic", "guard-topic",
                                      "--count", str(count), "--output", str(output),
                                      "--bootstrap", "isolated-fake:1", "--timeout-ms", str(timeout_ms),
+                                     *(["--retries", str(retries)] if retries is not None else []),
                                      *(["--offsets-only", "true"] if offsets_only else [])],
                                     env=env, capture_output=True, text=True, timeout=3)
             elapsed = time.monotonic() - started
@@ -136,9 +151,26 @@ class KafkaReaderGuardTests(unittest.TestCase):
         self.assertEqual(len(cleanup), 2)
         self.assertTrue(all(event["output_exists"] is False for event in cleanup))
         self.assertEqual(evidence["observer_policy"]["retries"], 5)
-        self.assertFalse(evidence["observer_policy"]["automatic_restart"])
+        self.assertEqual(evidence["coordinator_restarts"], 0)
         self.assertEqual(next(event for event in events if event["event"] == "kafka.construct")["retry"]["retries"], 5)
         self.assertEqual(next(event for event in events if event["event"] == "consumer.construct")["retries"], 5)
+
+    def test_loading_coordinator_restarts_before_data_and_still_reads_the_record(self):
+        result, evidence, _, _ = self.invoke("loading_once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(evidence["coordinator_restarts"], 1)
+        record, = evidence["records"]
+        self.assertEqual(base64.b64decode(record["key_base64"]), b"a\0b")
+
+    def test_coordinator_restart_guards_preserve_terminal_crashes(self):
+        for scenario, retries, restarts, code in (("loading_once", 0, 0, 14), ("loading_always", 2, 2, 14),
+                                                  ("loading_after_data", 2, 0, 14), ("other_retriable", 2, 0, 15)):
+            with self.subTest(scenario=scenario):
+                result, evidence, _, _ = self.invoke(scenario, retries=retries)
+                self.assert_failure(result, evidence, "Kafka consumer crashed")
+                self.assertEqual(evidence["consumer_evidence"]["crash"]["code"], code)
+                self.assertFalse(evidence["consumer_evidence"]["restart"])
+                self.assertEqual(evidence["coordinator_restarts"], restarts)
 
     def test_terminal_startup_crash_fails_without_waiting_for_record_deadline(self):
         result, evidence, events, elapsed = self.invoke("startup_crash")

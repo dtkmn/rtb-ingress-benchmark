@@ -8,7 +8,9 @@ A living benchmark harness for RTB-style ingress services across popular backend
 
 The **traffic surge benchmark** compares latency and recovery across seven receivers. Over 90 seconds, k6 raises the target from 3,000 to 4,500 requests/s, then returns to 3,000 requests/s. Each receiver waits for the Kafka leader's acknowledgement before returning HTTP success.
 
-For comparisons, [set up two AWS instances](docs/AWS_LEVEL4.md) so k6 has its own CPU and memory. From a clean, published checkout, the following command starts both hosts, collects results and cleans up. Budget about **US$0.83 per hour** in Northern Virginia before extras.
+The [**sustained benchmark**](#sustained-load-at-5-ms-p99) holds traffic at 8,000 requests/s for three minutes. It checks whether HTTP p99 stays at or below 5 ms in **each minute**, including Kafka confirmation. The [AWS sustained guide](docs/AWS_SUSTAINED.md) covers the seven-receiver campaign and the separate C + H2O trial.
+
+For the **traffic surge** comparison, [set up two AWS instances](docs/AWS_LEVEL4.md) so k6 has its own CPU and memory. From a clean, published checkout, the following command starts both hosts, collects results and cleans up. Budget about **US$0.83 per hour** in Northern Virginia before extras.
 
 ```bash
 python3 scripts/run-aws-level4.py --run
@@ -179,6 +181,7 @@ graph TB
 | **spring-receiver** | 8076 | Spring Boot 4 + WebFlux | Reactive Spring receiver baseline |
 | **spring-virtual-receiver** | 8078 | Spring Boot 4 + MVC + virtual threads | Blocking Spring receiver baseline |
 | **node-receiver** | 8077 | Node 24 + Fastify | JavaScript/TypeScript receiver baseline |
+| **c-h2o-receiver** | 8079 | C + H2O | Optional local sustained trial |
 | **quarkus-sinker** | 8074 | Quarkus JVM + Kafka Streams | Downstream sinker and persistence stage |
 
 **All services are built using multi-stage Dockerfiles** - no pre-build steps required!
@@ -202,11 +205,11 @@ docker compose up -d --build quarkus-receiver go-receiver
 # Optional persistence through the sinker and PostgreSQL
 docker compose up -d quarkus-sinker
 
-# Build all application images without starting them
+# Build the default receiver and pipeline images without starting them
 docker compose --profile receivers --profile pipeline build
 ```
 
-For grouped startup, `receivers` selects all receivers, `pipeline` selects the sinker and PostgreSQL, `monitoring` selects Prometheus and Grafana, and `tools` selects Kafdrop. See the [quick start](QUICKSTART.md) for credentials and cleanup. When upgrading, remove the old project's containers with `docker compose --profile '*' down` before starting the selected services. This preserves named volumes.
+For grouped startup, `receivers` selects the eight default receiver images, `h2o` selects C + H2O, `pipeline` selects the sinker and PostgreSQL, `monitoring` selects Prometheus and Grafana, and `tools` selects Kafdrop. See the [quick start](QUICKSTART.md) for credentials and cleanup. When upgrading, remove the old project's containers with `docker compose --profile '*' down` before starting the selected services. This preserves named volumes.
 
 ### Test the Endpoints
 
@@ -394,6 +397,37 @@ The runner builds local images, checks [receiver conformance](tests/conformance/
 
 The runner handles Kafka topic setup, receiver checks and result collation automatically. The [offline fixture checker](tests/conformance/README.md#check-the-fixtures-and-tools), [full-stack smoke test](QUICKSTART.md#automated-test), dependency checker and dashboard builder serve separate tasks.
 
+### Sustained load at 5 ms p99
+
+The [local sustained benchmark](docs/BENCHMARK_CONTRACT.md#sustained-load) runs each receiver once at **8,000 requests/s for three minutes** with 400 fixed k6 virtual users. HTTP p99 must stay at or below 5 ms in each minute while waiting for Kafka confirmation. The run covers Quarkus JVM, Quarkus Native, Go, Rust, Python FastAPI, Spring WebFlux and Node.js Fastify in that order.
+
+Follow the [performance setup](QUICKSTART.md#performance-testing), leave ports 8070–8073, 8075–8077 and 9092 free and use a quiet machine. Check the configuration without starting containers or traffic first.
+
+```bash
+BENCHMARK_WORKLOAD=sustained BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
+```
+
+The seven measurements take 21 minutes. Calibration and warm-ups bring scheduled traffic to 31 minutes 30 seconds. Allow extra time for builds, conformance, startup, drain and cleanup. The campaign creates and removes a separate Compose project and Kafka volume per trial. Leave `COMPOSE_PROJECT_NAME`, `BENCHMARK_SERVICES` and rate or duration overrides unset. To start the campaign, run
+
+```bash
+BENCHMARK_WORKLOAD=sustained scripts/run-benchmark-matrix.sh
+```
+
+Open `campaign.json` in the printed directory for each receiver's outcome at 8,000 requests/s. A `COMPLETE` run can include both `PASS` and `FAIL`. A `RECEIVER_HOLD` leaves that receiver unscored and lets the others continue. A shared `HOLD` stops the campaign. Inspect each `trial.json` for minute p99, reasons for misses and separate receiver and Kafka CPU and memory figures. Keep the raw output private. One pass cannot establish maximum capacity or a repeatable ranking.
+
+To test **C + H2O** separately on the same local workload, leave loopback port 8079 free. The first command checks configuration without starting traffic. The second builds and qualifies the receiver and runs its trial.
+
+```bash
+python3 -m scripts.sustained --h2o-only --check
+python3 -m scripts.sustained --h2o-only --run
+```
+
+This trial schedules 4 minutes 30 seconds of traffic including calibration and warm-ups. Its report covers C + H2O alone. `COMPLETE` means C earned a `PASS` or `FAIL`. A `RECEIVER_HOLD` produces `PARTIAL` and a nonzero exit. The default seven-receiver run and AWS schedules stay unchanged.
+
+### Experimental sustained load on AWS
+
+The [two-host sustained benchmark](docs/AWS_SUSTAINED.md) has its own launcher, private results and cleanup command. Preview it offline with `python3 scripts/run-aws-sustained.py`. The [C + H2O only trial](docs/AWS_SUSTAINED.md#run-c--h2o-only) runs separately from the seven-receiver campaign. All launch options incur charges. The [AWS traffic surge benchmark](docs/AWS_LEVEL4.md) retains its own command and schedule.
+
 ### Variable traffic and recovery
 
 After [setup](QUICKSTART.md#performance-testing), run the traffic surge benchmark. k6 schedules new requests independently of response times. The runner calibrates k6, checks conformance and gives each receiver two 10-second warm-ups followed by three 90-second measurements.
@@ -503,13 +537,15 @@ The runner divides the HTTP request count by CPU seconds from cumulative Docker 
 
 See [Benchmark History](docs/BENCHMARK_HISTORY.md) for earlier workloads and revisions.
 
-To view the dashboard offline, build it from the published snapshots and open `site/dist/index.html`. Rebuild after changing the source or snapshot data.
+To view the site offline, build it from the reviewed snapshots. Open `site/dist/index.html` for the surge dashboard or `site/dist/sustained/index.html` for the sustained results and setup. Rebuild after changing the source or snapshot data.
 
 ```bash
 python3 scripts/build_benchmark_site.py
 ```
 
 For a local web preview, run `python3 -m http.server --bind 127.0.0.1 -d site/dist 8000` and visit [the dashboard](http://127.0.0.1:8000/).
+
+For sustained load, group the reviewed receiver rows by run in [sustained.json](site/src/data/sustained.json). Use the first included trial’s UTC timestamp as the snapshot ID (`YYYYMMDD-HHMMSS`) and list it under `sustained_snapshot_ids` in [the manifest](site/src/data/published-snapshots.json). The normal build checks these IDs and clean revisions separately from the dashboard.
 
 For a fixed-concurrency snapshot, add the reviewed result directory ID to `site/src/data/published-snapshots.json` and refresh the committed data. For a surge comparison, include the reviewed phase medians and ranges in `site/src/data/site-data.json` under the same allowlisted ID. The refresh preserves these aggregates because a whole-run summary cannot recover phase percentiles.
 
@@ -604,11 +640,11 @@ Substitute any service name for a manual Compose build. For the matrix, let the 
 
 ## **11\. Dependency Management**
 
-This project uses automated dependency monitoring via GitHub Dependabot across all 8 services and 5 programming languages.
+Dependabot monitors the default services. Review the [C + H2O build pins](services/c-h2o-receiver/Dockerfile) manually, including upstream advisories, checksums and bundled license notices. Rebuild and rerun conformance after updates.
 
 ### Quick Start
 ```bash
-# Check for updates across all services
+# Check for updates across the default services
 ./scripts/check-dependency-updates.sh
 
 # Check specific service
