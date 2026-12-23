@@ -58,9 +58,15 @@ def main():
         return 0
     port, output = sys.argv[1:]
     duration, rate, minute_setting, seconds = window(port)
-    summary = Path(output)
+    # The target creates ~/aws-sustained before calibration or any trial.
+    root = os.path.join(os.path.realpath(Path.home()), "aws-sustained")
+    resolved = os.path.realpath(output)
+    if not resolved.startswith(root + os.sep):
+        raise ValueError("Expected a summary inside ~/aws-sustained")
+    summary = Path(resolved)
     status_file = summary.with_suffix(".exit")
-    if summary.suffix != ".json" or os.path.lexists(summary) or os.path.lexists(status_file):
+    if (summary.suffix != ".json" or Path(output).is_symlink()
+            or os.path.lexists(summary) or os.path.lexists(status_file)):
         raise ValueError(f"Expected a fresh JSON output path, got {summary}")
 
     # Only validated private addresses, numeric controls and the local script

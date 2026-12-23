@@ -112,12 +112,12 @@ def check_calibration_transport(directory):
             raise ValueError("Remote calibration did not qualify")
 
 
-def check_bindings(inspect, port):
+def check_bindings(stream, port):
     ports = ("8079",) if os.environ.get("BENCHMARK_AWS_H2O_ONLY") == "1" else (
         "8070", "8071", "8072", "8073", "8075", "8076", "8077")
     if port not in ports:
         raise ValueError("Unexpected receiver port")
-    container, = json.loads(Path(inspect).read_text())
+    container, = json.load(stream)
     bindings = container["NetworkSettings"]["Ports"]["8080/tcp"]
     expected = {("127.0.0.1", port), (os.environ["BENCHMARK_TARGET_IP"], port)}
     if len(bindings) != 2 or {(b["HostIp"], b["HostPort"]) for b in bindings} != expected:
@@ -182,7 +182,8 @@ def run(profile, target, generator, output):
 
 def main():
     if sys.argv[1:2] == ["--check-bindings"]:
-        check_bindings(*sys.argv[2:])
+        port, = sys.argv[2:]
+        check_bindings(sys.stdin, port)
         return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=MODE_SERVICES)

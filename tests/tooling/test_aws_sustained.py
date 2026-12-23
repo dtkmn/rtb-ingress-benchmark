@@ -280,22 +280,21 @@ class AwsSustainedTests(unittest.TestCase):
                 self.assertFalse((self.root / "outside").exists())
 
     def test_bindings_and_trial_identity_must_match(self):
-        path = self.root / "inspect.json"
         with patch.dict(os.environ, BENCHMARK_TARGET_IP=TARGET["private"]):
             for port in ("8072", "8075", "8076", "8077", "8079"):
                 bindings = [{"HostIp": ip, "HostPort": port} for ip in ("127.0.0.1", TARGET["private"])]
-                path.write_text(json.dumps([{"NetworkSettings": {"Ports": {"8080/tcp": bindings}}}]))
+                inspection = json.dumps([{"NetworkSettings": {"Ports": {"8080/tcp": bindings}}}])
                 mode = {"BENCHMARK_AWS_H2O_ONLY": "1"} if port == "8079" else {}
                 with patch.dict(os.environ, BENCHMARK_AWS_SUSTAINED="1", **mode):
-                    target.check_bindings(path, port)
+                    target.check_bindings(io.StringIO(inspection), port)
             for port in ("8074", "8078", "8079"):
                 with self.assertRaisesRegex(ValueError, "Unexpected receiver port"):
-                    target.check_bindings(path, port)
+                    target.check_bindings(io.StringIO(inspection), port)
             with self.assertRaisesRegex(ValueError, "receiver bindings"):
-                target.check_bindings(path, "8073")
+                target.check_bindings(io.StringIO(inspection), "8073")
             with patch.dict(os.environ, BENCHMARK_AWS_SUSTAINED="1", BENCHMARK_AWS_H2O_ONLY="1"):
                 with self.assertRaisesRegex(ValueError, "Unexpected receiver port"):
-                    target.check_bindings(path, "8077")
+                    target.check_bindings(io.StringIO(inspection), "8077")
         profile = target.Profile(RUN, REVISION, "campaign")
         trial = Trial("go-receiver")
         (self.root / "calibration").mkdir()

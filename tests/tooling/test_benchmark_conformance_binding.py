@@ -113,7 +113,7 @@ require('node:http').Server.prototype.listen = function (port, host) {
         commands = root / 'bin'
         commands.mkdir()
         events = root / 'events.jsonl'
-        output = root / 'output'
+        output = root / ('aws-sustained' if workload and workload.get('BENCHMARK_AWS_SUSTAINED') else 'output')
         if reuse_output:
             output.mkdir()
             (output / 'run-meta.txt').write_text('previous run')
@@ -271,7 +271,7 @@ else:
             env.pop('DURATION')
             if workload.get('BENCHMARK_AWS_SUSTAINED'):
                 # Exercise the checked-out binding validator against the fake Docker inspection.
-                env.update(PYTHONPATH=str(MATRIX.parents[1]), PYTHONDONTWRITEBYTECODE='1')
+                env.update(HOME=str(root), PYTHONPATH=str(MATRIX.parents[1]), PYTHONDONTWRITEBYTECODE='1')
             if workload.get('BENCHMARK_WORKLOAD') in ('level4', 'sustained-trial', 'go-kafka-trial'):
                 # Calibration and every window must use the selected binary, even with a different k6 on PATH.
                 pinned = root / 'selected bin' / 'k6'

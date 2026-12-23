@@ -27,7 +27,9 @@ class TransportTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.output = Path(directory.name) / "window.json"
+        self.home = Path(directory.name)
+        self.output = self.home / "aws-sustained" / "window.json"
+        self.output.parent.mkdir()
         self.status = self.output.with_suffix(".exit")
         mock = patch.object(remote_sustained.subprocess, "run")
         self.ssh = mock.start()
@@ -35,7 +37,8 @@ class TransportTests(unittest.TestCase):
         self.ssh.return_value = subprocess.CompletedProcess([], 0, b'{"metrics":{"iterations":{"count":1}}}')
 
     def invoke(self, port="8070", window=TRIAL, **overrides):
-        env = HOSTS | FIXED | window | overrides | {"PATH": "/offline", "AWS_SESSION_TOKEN": "fixture-only"}
+        env = HOSTS | FIXED | window | overrides | {"HOME": str(self.home), "PATH": "/offline",
+                                                  "AWS_SESSION_TOKEN": "fixture-only"}
         args = [port] if port == "--check" else [port, str(self.output)]
         with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["remote_sustained.py", *args]):
             return remote_sustained.main()
@@ -117,6 +120,18 @@ class TransportTests(unittest.TestCase):
                 self.output.unlink()
                 self.status.unlink()
 
+    def test_output_escape_is_rejected_before_creating_evidence_or_starting_ssh(self):
+        root = self.output.parent
+        sibling = self.home / "aws-sustained-other"
+        sibling.mkdir()
+        (root / "link").symlink_to(sibling, target_is_directory=True)
+        for parent in (root / ".." / sibling.name, root / "link"):
+            self.output = parent / "window.json"
+            with self.subTest(parent=parent), self.assertRaisesRegex(ValueError, "aws-sustained"):
+                self.invoke()
+        self.assertEqual(list(sibling.iterdir()), [])
+        self.ssh.assert_not_called()
+
     def test_missing_summary_and_reused_evidence_cannot_pass(self):
         self.ssh.return_value.stdout = b'{"metrics":{}}'
         with self.assertRaises(ValueError):
@@ -130,6 +145,10 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.invoke()
         self.assertEqual(self.output.read_text(), "earlier observation")
+        self.output.unlink()
+        self.output.symlink_to("unused.json")
+        with self.assertRaises(ValueError):
+            self.invoke()
         self.ssh.assert_called_once()
 
     def test_connection_failure_keeps_exit_status_without_a_local_retry(self):

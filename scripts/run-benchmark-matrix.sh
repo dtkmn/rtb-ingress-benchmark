@@ -901,7 +901,7 @@ for service in "${SERVICES[@]}"; do
   apply_cpuset_if_requested "$service" "$BENCHMARK_RECEIVER_CPUSET"
   capture_container_inspect "$service"
   if [[ "$aws_sustained" == true ]]; then
-    python3 -m scripts.aws_sustained --check-bindings "$OUT_DIR/$service-container-inspect.json" "${base_url##*:}"
+    python3 -m scripts.aws_sustained --check-bindings "${base_url##*:}" < "$OUT_DIR/$service-container-inspect.json"
   fi
   validate_conformance_image_binding "$service"
   case "$service" in
