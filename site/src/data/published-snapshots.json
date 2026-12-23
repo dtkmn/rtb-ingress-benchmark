@@ -1,5 +1,11 @@
 {
-  "description": "Only snapshot IDs listed here are eligible for the published dashboard. Local results under results/ are exploratory until an ID is added here intentionally.",
+  "description": "The dashboard and history use snapshot_ids. The sustained comparison uses sustained_snapshot_ids. Only reviewed snapshots listed here are eligible.",
+  "sustained_snapshot_ids": [
+    "20261222-064240",
+    "20261222-111753",
+    "20261222-122606",
+    "20261222-220656"
+  ],
   "snapshot_ids": [
     "20261218-044907",
     "20260704-162801",

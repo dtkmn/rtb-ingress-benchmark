@@ -8,7 +8,9 @@ A living benchmark harness for RTB-style ingress services across popular backend
 
 The **traffic surge benchmark** compares latency and recovery across seven receivers. Over 90 seconds, k6 raises the target from 3,000 to 4,500 requests/s, then returns to 3,000 requests/s. Each receiver waits for the Kafka leader's acknowledgement before returning HTTP success.
 
-For comparisons, [set up two AWS instances](docs/AWS_LEVEL4.md) so k6 has its own CPU and memory. From a clean, published checkout, the following command starts both hosts, collects results and cleans up. Budget about **US$0.83 per hour** in Northern Virginia before extras.
+The [**sustained benchmark**](#sustained-load-at-5-ms-p99) holds traffic at 8,000 requests/s for three minutes. It checks whether HTTP p99 stays at or below 5 ms in **each minute**, including Kafka confirmation. The [AWS sustained guide](docs/AWS_SUSTAINED.md) covers the seven-receiver campaign and the separate C + H2O trial.
+
+For the **traffic surge** comparison, [set up two AWS instances](docs/AWS_LEVEL4.md) so k6 has its own CPU and memory. From a clean, published checkout, the following command starts both hosts, collects results and cleans up. Budget about **US$0.83 per hour** in Northern Virginia before extras.
 
 ```bash
 python3 scripts/run-aws-level4.py --run
@@ -535,13 +537,15 @@ The runner divides the HTTP request count by CPU seconds from cumulative Docker 
 
 See [Benchmark History](docs/BENCHMARK_HISTORY.md) for earlier workloads and revisions.
 
-To view the dashboard offline, build it from the published snapshots and open `site/dist/index.html`. Rebuild after changing the source or snapshot data.
+To view the site offline, build it from the reviewed snapshots. Open `site/dist/index.html` for the surge dashboard or `site/dist/sustained/index.html` for the sustained results and setup. Rebuild after changing the source or snapshot data.
 
 ```bash
 python3 scripts/build_benchmark_site.py
 ```
 
 For a local web preview, run `python3 -m http.server --bind 127.0.0.1 -d site/dist 8000` and visit [the dashboard](http://127.0.0.1:8000/).
+
+For sustained load, group the reviewed receiver rows by run in [sustained.json](site/src/data/sustained.json). Use the first included trial’s UTC timestamp as the snapshot ID (`YYYYMMDD-HHMMSS`) and list it under `sustained_snapshot_ids` in [the manifest](site/src/data/published-snapshots.json). The normal build checks these IDs and clean revisions separately from the dashboard.
 
 For a fixed-concurrency snapshot, add the reviewed result directory ID to `site/src/data/published-snapshots.json` and refresh the committed data. For a surge comparison, include the reviewed phase medians and ranges in `site/src/data/site-data.json` under the same allowlisted ID. The refresh preserves these aggregates because a whole-run summary cannot recover phase percentiles.
 

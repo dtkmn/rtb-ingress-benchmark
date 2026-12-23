@@ -1,0 +1,154 @@
+{
+  "hardware": "2 × EC2 m7i.2xlarge in us-east-1a",
+  "os": "Ubuntu 24.04 LTS · x86-64 · Linux 7.0.0-1021-aws",
+  "docker_version": "29.10.2",
+  "compose_version": "5.8.1",
+  "quarkus_platform_version": "4.0.2.1",
+  "benchmark_preset": "strict-1",
+  "mode": "confirm",
+  "kafka_acks": 1,
+  "budget": "Receiver 2 vCPU / 768 MiB · Kafka 2 vCPU / 1 GiB",
+  "generator": "k6 2.4.0 on a separate host · 400 fixed VUs · 8,000 requests/s for 3 minutes",
+  "snapshots": [
+    {
+      "id": "20261222-064240",
+      "timestamp": "2026-12-22T06:42:40+00:00",
+      "git_sha": "0e07fa298e9cb80590d46f0af55babcf70cdd87c",
+      "git_dirty": false,
+      "campaign_status": "HOLD",
+      "rows": [
+        {
+          "service_id": "quarkus-receiver",
+          "service_label": "Quarkus JVM",
+          "status": "PASS",
+          "starts_per_second": 8000.01,
+          "dropped_iterations": 0,
+          "p99_ms": 1.032,
+          "worst_minute_p99_ms": 1.061,
+          "receiver_cores": 0.7093541,
+          "receiver_mib": 193.89724,
+          "kafka_cores": 0.3678933,
+          "kafka_mib": 445.75917
+        },
+        {
+          "service_id": "quarkus-receiver-native",
+          "service_label": "Quarkus Native",
+          "status": "PASS",
+          "starts_per_second": 7999.99,
+          "dropped_iterations": 0,
+          "p99_ms": 3.464,
+          "worst_minute_p99_ms": 3.588,
+          "receiver_cores": 1.1523802,
+          "receiver_mib": 19.47052,
+          "kafka_cores": 0.3641145,
+          "kafka_mib": 441.16806
+        }
+      ]
+    },
+    {
+      "id": "20261222-111753",
+      "timestamp": "2026-12-22T11:17:53+00:00",
+      "git_sha": "b5041682797c2c8b37b1f4863e909b15ab279c88",
+      "git_dirty": false,
+      "campaign_status": "HOLD",
+      "rows": [
+        {
+          "service_id": "rust-receiver",
+          "service_label": "Rust",
+          "status": "PASS",
+          "starts_per_second": 8000.01,
+          "dropped_iterations": 0,
+          "p99_ms": 1.008,
+          "worst_minute_p99_ms": 1.055,
+          "receiver_cores": 0.4561525,
+          "receiver_mib": 15.83964,
+          "kafka_cores": 0.3740429,
+          "kafka_mib": 434.33398
+        },
+        {
+          "service_id": "go-receiver",
+          "service_label": "Go",
+          "status": "PASS",
+          "starts_per_second": 8000.01,
+          "dropped_iterations": 0,
+          "p99_ms": 4.087,
+          "worst_minute_p99_ms": 4.404,
+          "receiver_cores": 0.6901373,
+          "receiver_mib": 22.57778,
+          "kafka_cores": 0.4286779,
+          "kafka_mib": 441.0674
+        }
+      ]
+    },
+    {
+      "id": "20261222-122606",
+      "timestamp": "2026-12-22T12:26:06+00:00",
+      "git_sha": "3e80470538dcdabd7afca6483c3c9d000d197138",
+      "git_dirty": false,
+      "campaign_status": "PARTIAL",
+      "rows": [
+        {
+          "service_id": "spring-receiver",
+          "service_label": "Spring WebFlux",
+          "status": "PASS",
+          "starts_per_second": 8000.02,
+          "dropped_iterations": 0,
+          "p99_ms": 1.33,
+          "worst_minute_p99_ms": 1.435,
+          "receiver_cores": 0.8867583,
+          "receiver_mib": 222.30801,
+          "kafka_cores": 0.3763295,
+          "kafka_mib": 437.96556
+        },
+        {
+          "service_id": "python-receiver",
+          "service_label": "Python FastAPI",
+          "status": "RECEIVER_HOLD",
+          "starts_per_second": 4484.72,
+          "dropped_iterations": 632746,
+          "p99_ms": 130.376,
+          "worst_minute_p99_ms": 132.012,
+          "receiver_cores": 1.0168987,
+          "receiver_mib": 49.41025,
+          "kafka_cores": 0.0316031,
+          "kafka_mib": 443.36898
+        },
+        {
+          "service_id": "node-receiver",
+          "service_label": "Node.js Fastify",
+          "status": "RECEIVER_HOLD",
+          "starts_per_second": 4076.12,
+          "dropped_iterations": 706301,
+          "p99_ms": 160.9,
+          "worst_minute_p99_ms": 165.262,
+          "receiver_cores": 1.3551943,
+          "receiver_mib": 81.77462,
+          "kafka_cores": 0.3102027,
+          "kafka_mib": 434.32798
+        }
+      ]
+    },
+    {
+      "id": "20261222-220656",
+      "timestamp": "2026-12-22T22:06:56+00:00",
+      "git_sha": "3ddd35d6ecf4848e077d482486e48a00c618235c",
+      "git_dirty": false,
+      "campaign_status": "COMPLETE",
+      "rows": [
+        {
+          "service_id": "c-h2o-receiver",
+          "service_label": "C + H2O",
+          "status": "PASS",
+          "starts_per_second": 8000.01,
+          "dropped_iterations": 0,
+          "p99_ms": 0.911,
+          "worst_minute_p99_ms": 0.934,
+          "receiver_cores": 0.3170404,
+          "receiver_mib": 9.48543,
+          "kafka_cores": 0.3525091,
+          "kafka_mib": 442.46972
+        }
+      ]
+    }
+  ]
+}

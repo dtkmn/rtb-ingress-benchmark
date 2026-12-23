@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
-from datetime import datetime
+from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 
@@ -593,7 +594,118 @@ def render_dashboard(html: str, snapshots: list[dict]) -> str:
     return html.replace("<!-- surge-rows -->", table)
 
 
+def sustained_row(row: dict, snapshot_id: str) -> str:
+    cpu, memory = row["receiver_cores"], row["receiver_mib"]
+    kafka_cpu, kafka_memory = row["kafka_cores"], row["kafka_mib"]
+    cells = (
+        ("Starts/s", f'{row["starts_per_second"]:,.2f}'),
+        ("Dropped starts", f'{row["dropped_iterations"]:,d}'),
+        ("Run p99 (ms)", f'{row["p99_ms"]:.3f}'),
+        ("Worst min p99 (ms)", f'{row["worst_minute_p99_ms"]:.3f}'),
+        ("Receiver cores", f"{cpu:.3f}"), ("Receiver MiB", f"{memory:.2f}"),
+        ("Kafka cores", f"{kafka_cpu:.3f}"), ("Kafka MiB", f"{kafka_memory:.2f}"),
+        ("Total cores", f"{cpu + kafka_cpu:.3f}"), ("Total MiB", f"{memory + kafka_memory:.2f}"),
+    )
+    return (
+        f'<tr data-snapshot-id="{snapshot_id}"><th scope="row">'
+        f'<span class="symbol {escape(row["service_id"])}" aria-hidden="true"></span>'
+        f'{escape(row["service_label"])}'
+        f'<small class="receiver-status {escape(row["status"])}">{escape(row["status"])}</small></th>'
+        + "".join(f'<td data-label="{label}">{value}</td>' for label, value in cells)
+        + "</tr>"
+    )
+
+
+def render_sustained(html: str, data: dict, allowed: list[str]) -> str:
+    # One displayed comparison combines selected trials from several clean revisions.
+    snapshots = data["snapshots"]
+    ids = [snapshot["id"] for snapshot in snapshots]
+    if not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed):
+        raise ValueError("sustained_snapshot_ids must be a list of snapshot IDs.")
+    if not ids or len(set(ids)) != len(ids) or sorted(ids) != sorted(allowed):
+        raise ValueError("Sustained snapshots must match the allowlist exactly, without duplicates.")
+    for key in ("hardware", "os", "docker_version", "compose_version", "quarkus_platform_version",
+                "benchmark_preset", "mode", "generator", "budget"):
+        if not isinstance(data.get(key), str) or not data[key].strip():
+            raise ValueError(f"Missing sustained metadata: {key}")
+    if type(data.get("kafka_acks")) is not int or data["kafka_acks"] != 1:
+        raise ValueError("Sustained comparisons require Kafka leader acknowledgement.")
+
+    dates = set()
+    sources = []
+    rows = {}
+    for snapshot in snapshots:
+        stamp = datetime.fromisoformat(snapshot["timestamp"])
+        snapshot_id = snapshot["id"]
+        sha = snapshot["git_sha"]
+        if stamp.tzinfo is None or stamp.astimezone(timezone.utc).strftime("%Y%m%d-%H%M%S") != snapshot_id:
+            raise ValueError(f"Invalid UTC timestamp for sustained snapshot {snapshot_id}")
+        dates.add(stamp.astimezone(timezone.utc).date().isoformat())
+        if snapshot.get("git_dirty") is not False or not re.fullmatch("[0-9a-f]{40}", sha):
+            raise ValueError(f"Sustained snapshot {snapshot_id} requires a clean Git revision.")
+        if not snapshot["rows"]:
+            raise ValueError(f"No receiver results for sustained snapshot {snapshot_id}")
+        for row in snapshot["rows"]:
+            service = row["service_id"]
+            if service in rows:
+                raise ValueError(f"Duplicate sustained result for {service}")
+            rows[service] = (row, snapshot_id)
+        outcomes = "".join(
+            f'<dt>{escape(row["service_label"])}</dt>'
+            f'<dd class="receiver-status {escape(row["status"])}">{escape(row["status"])}</dd>'
+            for row in snapshot["rows"]
+        )
+        sources.append(
+            f'<div class="campaign"><p>'
+            f'<span>Campaign status <strong>{escape(snapshot["campaign_status"])}</strong></span>'
+            f'<span><code>{snapshot_id}</code> · '
+            f'<a href="{escape(repo_commit_url(sha))}"><code>{sha[:7]}</code></a></span></p>'
+            f'<dl aria-label="Receiver status">{outcomes}</dl></div>'
+        )
+
+    groups = {
+        "PASS": "met the target",
+        "FAIL": "exceeded the latency target",
+        "RECEIVER_HOLD": "unscored due to dropped starts. These measurements reflect lower request rates.",
+    }
+    bodies = {status: [] for status in groups}
+    for row, snapshot_id in sorted(rows.values(), key=lambda pair: pair[0]["p99_ms"]):
+        bodies[row["status"]].append(sustained_row(row, snapshot_id))
+    table = []
+    for status, body in bodies.items():
+        if body:
+            style = "" if status == "PASS" else ' class="held"'
+            table.append(
+                f'<tbody{style}><tr class="group"><th scope="rowgroup" colspan="11">'
+                f'{status} · {len(body)} {groups[status]}</th></tr>' + "\n".join(body) + "</tbody>"
+            )
+
+    settings = {
+        "Date (UTC)": ", ".join(sorted(dates)),
+        "Hosts": data["hardware"],
+        "OS": data["os"],
+        "Runtime": f'Docker Engine {data["docker_version"]} · Compose {data["compose_version"]}',
+        "Quarkus": data["quarkus_platform_version"],
+        "Limits": data["budget"],
+        "Delivery": f'{data["benchmark_preset"]} · {data["mode"]} · Kafka acks={data["kafka_acks"]}',
+        "Load": data["generator"],
+    }
+    setup = "".join(f"<dt>{key}</dt><dd>{escape(value)}</dd>" for key, value in settings.items())
+    for slot, content in (("rows", "\n".join(table)), ("sources", "\n".join(sources)), ("setup", setup)):
+        marker = f"<!-- sustained-{slot} -->"
+        if html.count(marker) != 1:
+            raise ValueError(f"Expected one {marker} in the sustained page")
+        html = html.replace(marker, content)
+    return html
+
+
 def build_site() -> None:
+    sustained_page = Path("sustained/index.html")
+    sustained = render_sustained(
+        (SITE_SRC_DIR / sustained_page).read_text(),
+        json.loads((SITE_SRC_DIR / "data/sustained.json").read_text()),
+        json.loads(PUBLISHED_SNAPSHOT_IDS_PATH.read_text())["sustained_snapshot_ids"],
+    )
     site_data = load_site_data(refresh_source_data=env_flag("BENCHMARK_SITE_REFRESH_DATA"))
     if SITE_DIST_DIR.exists():
         shutil.rmtree(SITE_DIST_DIR)
@@ -601,6 +713,7 @@ def build_site() -> None:
 
     dashboard = SITE_DIST_DIR / "index.html"
     dashboard.write_text(render_dashboard(dashboard.read_text(), site_data["snapshots"]))
+    (SITE_DIST_DIR / sustained_page).write_text(sustained)
 
     data_path = SITE_DIST_DIR / "data" / "site-data.json"
     data_path.parent.mkdir(parents=True, exist_ok=True)

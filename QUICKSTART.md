@@ -1,6 +1,6 @@
 # Quick Start Guide - Kafka KRaft Edition
 
-To run the traffic surge benchmark or the standard throughput benchmark, skip to [Performance Testing](#performance-testing). The manual stack below is optional.
+For surge, sustained or fixed-concurrency benchmarks, skip to [Performance Testing](#performance-testing). The manual stack below is optional.
 
 ## Prerequisites
 - Docker Engine 28+ with Docker Compose v2.17+ or a compatible Docker Desktop
@@ -106,7 +106,7 @@ Sign in as `admin`. Supply the secret when creating or recreating Grafana, inclu
 
 ## Performance Testing
 
-For a comparison with a separate load generator, follow the [two-instance AWS guide](docs/AWS_LEVEL4.md). The launcher handles installation on both hosts and cleanup. For a local check, continue below.
+For a separate load generator, choose the AWS guide for [traffic surge and recovery](docs/AWS_LEVEL4.md) or [sustained load at 8,000 requests/s](docs/AWS_SUSTAINED.md). For a local check, continue below.
 
 Use a clean Git checkout on a quiet host. The commands below share one machine between Docker, Kafka, the receivers and k6. Keep the benchmark ports private. Allow outbound access for package downloads and image builds. The runner uses the local Kafka broker and leaves the sinker, PostgreSQL and monitoring off.
 
@@ -118,10 +118,17 @@ For CPU measurements, select a Docker context with a local Unix socket and use c
 
 ### 1. Validate the setup
 
-Run these commands in the repository root. The Kafka checker uses the Node receiver's locked packages even when measuring another receiver. Validation checks inputs and renders Compose without starting services or generating traffic.
+In the repository root, install the Node receiver's locked packages. The Kafka checker uses them even when measuring another receiver.
 
 ```bash
 npm ci --prefix services/node-receiver --ignore-scripts --no-audit --no-fund
+```
+
+For steady traffic, continue with the [sustained benchmark](README.md#sustained-load-at-5-ms-p99). It covers the seven-receiver campaign and the separate C + H2O trial on port 8079.
+
+For the traffic surge benchmark, validate the inputs and render Compose without starting services or generating traffic.
+
+```bash
 BENCHMARK_WORKLOAD=level4 BENCHMARK_VALIDATE_ONLY=1 scripts/run-benchmark-matrix.sh
 ```
 

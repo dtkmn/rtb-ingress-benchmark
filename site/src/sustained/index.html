@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sustained load benchmark | RTB Ingress Benchmark</title>
+    <link rel="canonical" href="https://danieltse.org/rtb-ingress-benchmark/sustained/" />
+    <meta name="description" content="Compare HTTP p99, request rates, CPU and memory across eight RTB receivers and Kafka under a sustained target of 8,000 requests per second." />
+    <link rel="icon" href="../assets/brand/rtb-ingress-icon.svg?v=2" type="image/svg+xml" sizes="any" />
+    <link rel="stylesheet" href="../assets/styles.css" />
+    <meta property="og:title" content="Sustained load benchmark | RTB Ingress Benchmark" />
+    <meta property="og:description" content="Each minute has a 5 ms HTTP p99 target at a steady 8,000 requests per second." />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://danieltse.org/rtb-ingress-benchmark/sustained/" />
+  </head>
+  <body data-page="sustained">
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <div class="wrap masthead">
+        <a class="brand" href="../index.html">
+          <img src="../assets/brand/rtb-ingress-icon.svg" width="32" height="32" alt="" />
+          RTB Ingress Benchmark
+        </a>
+        <nav aria-label="Primary">
+          <a href="../index.html">Dashboard</a>
+          <a href="../sustained/index.html" aria-current="page">Sustained</a>
+          <a href="../history/index.html">History</a>
+          <a href="../methodology/index.html">Methodology</a>
+        </nav>
+        <a class="github external" href="https://github.com/dtkmn/rtb-ingress-benchmark">GitHub</a>
+      </div>
+    </header>
+
+    <main class="wrap" id="main">
+      <section class="hero" aria-labelledby="sustained">
+        <div>
+          <h1 id="sustained">Sustained load benchmark</h1>
+          <p>k6 targets 8,000 requests/s for three minutes. HTTP p99 must stay at or below 5 ms in each minute, including the wait for Kafka confirmation.</p>
+          <div class="actions">
+            <a class="button" href="#results">View results ↓</a>
+            <a href="#scoring">Scoring rules ↓</a>
+          </div>
+        </div>
+        <figure class="schedule" aria-label="Target of 8,000 requests per second across three consecutive 60-second scoring windows.">
+          <figcaption>Scheduled load (req/s)</figcaption>
+          <div class="plot" aria-hidden="true">
+            <div class="y-axis"><span>8,000</span><span>6,000</span><span>4,000</span><span>2,000</span><span>0</span></div>
+            <div class="x-axis"><span>0 s</span><span>60 s</span><span>120 s</span><span>180 s</span></div>
+            <div class="windows"><span>Minute 1</span><span>Minute 2</span><span>Minute 3</span></div>
+          </div>
+        </figure>
+      </section>
+
+      <section class="sustained-results" id="results" aria-labelledby="results-title">
+        <div class="heading">
+          <h2 id="results-title">Receiver results on AWS</h2>
+          <span id="workload">8,000 requests/s · 3 minutes · 400 fixed VUs</span>
+        </div>
+        <p>Each receiver keeps its score even if the campaign stops later. The <strong>worst minute</strong> determines whether it met the 5 ms p99 target.</p>
+        <table aria-label="Sustained load, HTTP latency and resource use by receiver">
+          <colgroup span="1"></colgroup><colgroup span="2"></colgroup><colgroup span="2"></colgroup>
+          <colgroup span="2"></colgroup><colgroup span="2"></colgroup><colgroup span="2"></colgroup>
+          <thead>
+            <tr>
+              <th rowspan="2" scope="col">Service and status</th>
+              <th colspan="2" scope="colgroup">Traffic</th>
+              <th colspan="2" scope="colgroup">HTTP p99 (ms)</th>
+              <th colspan="2" scope="colgroup">Receiver</th>
+              <th colspan="2" scope="colgroup">Kafka</th>
+              <th colspan="2" scope="colgroup">Combined</th>
+            </tr>
+            <tr>
+              <th scope="col">Starts/s</th><th scope="col">Dropped</th>
+              <th scope="col">Whole run</th><th scope="col">Worst minute</th>
+              <th scope="col">Cores</th><th scope="col">MiB</th>
+              <th scope="col">Cores</th><th scope="col">MiB</th>
+              <th scope="col">Cores</th><th scope="col">MiB</th>
+            </tr>
+          </thead>
+          <!-- sustained-rows -->
+        </table>
+        <p class="reading">CPU is the average number of cores used through Kafka settlement. Memory is the average sampled container usage in MiB. Combined figures add the receiver and Kafka before rounding and exclude k6 and host overhead.</p>
+        <p class="reading">The table shows one trial per receiver across four code revisions, including a separate C + H2O trial. These observations cannot establish a repeatable ranking.</p>
+        <details id="snapshot-details">
+          <summary>Benchmark setup, campaign status and source revisions</summary>
+          <div id="metadata">
+            <dl><!-- sustained-setup --></dl>
+            <div>
+              <p>A campaign can stop on HOLD after individual receivers have passed. Each snapshot lists only the trials shown in the table.</p>
+              <!-- sustained-sources -->
+              <p>Each snapshot ID uses the first included trial’s UTC timestamp. All four revisions had clean working trees.</p>
+              <p><a href="../data/sustained.json">View comparison data (JSON)</a></p>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <article id="scoring">
+        <h2>How scoring works</h2>
+        <div>
+          <p>After warm-up, k6 schedules requests with 400 fixed virtual users. Each request counts in the minute it starts, even if it finishes later. The p99 is the time by which 99% of that minute’s requests finish.</p>
+          <h3>Receiver status</h3>
+          <dl class="phases">
+            <dt>PASS</dt><dd>All three minutes meet the 5 ms p99 target at the required load.</dd>
+            <dt>FAIL</dt><dd>A valid trial exceeds 5 ms p99 in any minute, even if the overall p99 meets the target.</dd>
+            <dt>RECEIVER_HOLD</dt><dd>Dropped starts leave a receiver unscored. If the other checks pass, the campaign continues with the next receiver.</dd>
+          </dl>
+          <p>For a valid score, starts in each minute must be within 1% of the target, with no dropped or unfinished iterations. Every request must return HTTP 200 after the Kafka leader acknowledges the write. After the receiver drains, delivery counts must match the change in broker log offsets.</p>
+          <h3>Campaign status</h3>
+          <dl class="phases">
+            <dt>COMPLETE</dt><dd>Every scheduled receiver earned a score. That can include FAIL.</dd>
+            <dt>PARTIAL</dt><dd>All scheduled trials finished, with at least one receiver left unscored.</dd>
+            <dt>HOLD</dt><dd>The campaign stopped early because a check failed. Earlier PASS and FAIL scores still stand.</dd>
+          </dl>
+        </div>
+      </article>
+      <article>
+        <h2>What runs</h2>
+        <div>
+          <p>The campaign tests seven receivers one at a time with a fresh Kafka broker for each. It covers Quarkus JVM, Quarkus Native, Go, Rust, Python FastAPI, Spring WebFlux and Node.js Fastify. Run <strong>C + H2O</strong> separately with the same schedule and scoring rules.</p>
+          <p>Locally, k6 shares a machine with the receiver and Kafka. On AWS, k6 runs on a separate host. Compare trials within the same setup. The <a href="../index.html">traffic surge benchmark</a> uses a different schedule to measure recovery.</p>
+          <p><a class="external" href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/3ddd35d6ecf4848e077d482486e48a00c618235c/README.md#sustained-load-at-5-ms-p99">Run locally</a> · <a class="external" href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/3ddd35d6ecf4848e077d482486e48a00c618235c/docs/AWS_SUSTAINED.md">AWS guide</a></p>
+        </div>
+      </article>
+      <article>
+        <h2>Reading the report</h2>
+        <div>
+          <p>In <code>campaign.json</code>, the top-level <code>status</code> describes the campaign. Look under <code>results</code> for each receiver’s outcome.</p>
+          <p>Open <code>trial.json</code> for each minute’s p99 and separate CPU and memory figures for the receiver and Kafka. Average CPU is measured in cores. Memory samples cover the whole container. A single trial cannot establish maximum capacity.</p>
+          <p><a class="external" href="https://github.com/dtkmn/rtb-ingress-benchmark/blob/3ddd35d6ecf4848e077d482486e48a00c618235c/docs/BENCHMARK_CONTRACT.md#sustained-load">Full scoring rules</a></p>
+        </div>
+      </article>
+    </main>
+
+    <footer class="wrap">
+      <strong>RTB Ingress Benchmark</strong>
+      <a class="external" href="https://github.com/dtkmn/rtb-ingress-benchmark">GitHub</a>
+    </footer>
+  </body>
+</html>
