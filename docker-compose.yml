@@ -90,7 +90,7 @@ services:
 
   grafana:
     profiles: [monitoring]
-    image: grafana/grafana:13.4.0
+    image: grafana/grafana:13.4.1
     environment:
       - GF_AUTH_ANONYMOUS_ENABLED=false
       - GF_SECURITY_ADMIN_PASSWORD__FILE=/run/secrets/grafana_admin_password
