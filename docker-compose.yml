@@ -120,7 +120,7 @@ services:
   
   postgres:
     profiles: [pipeline]
-    image: "pgvector/pgvector:0.8.7-pg17-trixie" # Use a pgvector-enabled image
+    image: "pgvector/pgvector:1.0.0-pg17-trixie" # Use a pgvector-enabled image
     environment:
       POSTGRES_DB: postgres
       POSTGRES_USER: user
